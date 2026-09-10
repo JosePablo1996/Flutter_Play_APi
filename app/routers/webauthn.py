@@ -14,6 +14,14 @@ from app.auth import create_access_token
 from app.auth_utils import get_current_user
 from app.services.device_alert import send_new_device_alert
 
+# ✅ NUEVO: Importar utilidades de sesión
+from app.utils.session_utils import (
+    revoke_all_user_sessions,
+    revoke_session_by_token,
+    get_session_config,
+    SESSION_TIMEOUT_MINUTES
+)
+
 router = APIRouter(prefix="/webauthn", tags=["webauthn"])
 security = HTTPBearer()
 
@@ -76,7 +84,6 @@ def get_client_info(request: Request) -> dict:
     user_agent = request.headers.get("user-agent", "")
     ua = user_agent.lower()
     
-    # Detectar tipo de dispositivo
     if 'mobile' in ua or 'android' in ua or 'iphone' in ua:
         device_type = "Mobile"
     elif 'tablet' in ua or 'ipad' in ua:
@@ -86,7 +93,6 @@ def get_client_info(request: Request) -> dict:
     else:
         device_type = "Unknown"
     
-    # Detectar navegador
     if 'chrome' in ua and 'edg' not in ua and 'opr' not in ua:
         browser = "Chrome"
     elif 'firefox' in ua:
@@ -100,7 +106,6 @@ def get_client_info(request: Request) -> dict:
     else:
         browser = "Unknown"
     
-    # Detectar SO
     if 'windows' in ua:
         os_name = "Windows"
     elif 'mac' in ua:
@@ -114,7 +119,6 @@ def get_client_info(request: Request) -> dict:
     else:
         os_name = "Unknown"
     
-    # Obtener IP
     ip_address = request.headers.get("x-forwarded-for")
     if not ip_address:
         ip_address = request.headers.get("x-real-ip")
@@ -207,8 +211,17 @@ async def log_login_history(
         return None
 
 
+# ============================================
+# ✅ MODIFICADO: CREAR SESIÓN CON SINGLE SESSION
+# ============================================
+
 async def create_user_session(request: Request, user_id: str, email: str, session_token: str = None) -> dict:
-    """Crear una nueva sesión de usuario en user_sessions"""
+    """
+    Crear una nueva sesión de usuario en user_sessions.
+    
+    ✅ SINGLE SESSION: Revoca TODAS las sesiones anteriores del usuario
+    antes de crear la nueva. Esto garantiza que solo haya UNA sesión activa.
+    """
     try:
         supabase_admin = get_supabase_admin()
         
@@ -217,19 +230,38 @@ async def create_user_session(request: Request, user_id: str, email: str, sessio
         if not session_token:
             session_token = secrets.token_urlsafe(64)
         
-        # Primero, eliminar sesiones existentes con el mismo token (evitar duplicados)
+        # ✅ PASO 1: REVOCAR TODAS LAS SESIONES ANTERIORES (SINGLE SESSION)
+        print(f"🔄 [WEBAUTHN-CREATE_SESSION] Revocando sesiones anteriores para {email}...")
+        revoked_count = await revoke_all_user_sessions(
+            user_id=user_id,
+            except_token=None,
+            reason="passkey_login"
+        )
+        
+        if revoked_count > 0:
+            print(f"✅ [WEBAUTHN-CREATE_SESSION] Se revocaron {revoked_count} sesiones anteriores")
+            
+            await log_activity(
+                user_id=user_id,
+                action="sessions_revoked_on_passkey_login",
+                details={
+                    "revoked_count": revoked_count,
+                    "new_device": client_info["device_name"],
+                    "reason": "single_session"
+                },
+                ip_address=client_info["ip_address"],
+                user_agent=client_info["user_agent"]
+            )
+        else:
+            print(f"ℹ️ [WEBAUTHN-CREATE_SESSION] No había sesiones anteriores para revocar")
+        
+        # ✅ PASO 2: Eliminar sesión duplicada con el mismo token (por si acaso)
         try:
             supabase_admin.table("user_sessions").delete().eq("session_token", session_token).execute()
         except Exception as e:
             print(f"⚠️ [WEBAUTHN-CREATE_SESSION] Error limpiando token duplicado: {str(e)}")
         
-        # Marcar otras sesiones como no actuales
-        try:
-            supabase_admin.table("user_sessions").update({"is_current": False}).eq("user_id", user_id).execute()
-            print(f"✅ [WEBAUTHN-CREATE_SESSION] Sesiones anteriores marcadas como no actuales")
-        except Exception as e:
-            print(f"⚠️ [WEBAUTHN-CREATE_SESSION] Error actualizando otras sesiones: {str(e)}")
-        
+        # ✅ PASO 3: Crear la nueva sesión marcada como is_current=True
         session_data = {
             "user_id": user_id,
             "email": email,
@@ -248,7 +280,10 @@ async def create_user_session(request: Request, user_id: str, email: str, sessio
         }
         
         result = supabase_admin.table("user_sessions").insert(session_data).execute()
-        print(f"✅ [WEBAUTHN-CREATE_SESSION] Sesión creada para {email}")
+        print(f"✅ [WEBAUTHN-CREATE_SESSION] Nueva sesión creada para {email}")
+        print(f"   Dispositivo: {session_data.get('device_name')}")
+        print(f"   Total sesiones activas: 1 (Single Session)")
+        
         return result.data[0] if result.data else None
     except Exception as e:
         print(f"❌ [WEBAUTHN-CREATE_SESSION] Error: {str(e)}")
@@ -471,12 +506,17 @@ async def login_begin_without_email():
 
 
 # ============================================
-# ENDPOINT DE AUTENTICACIÓN COMPLETA (CORREGIDO)
+# ✅ MODIFICADO: ENDPOINT DE AUTENTICACIÓN COMPLETA CON SINGLE SESSION
 # ============================================
 
 @router.post("/login/complete", response_model=LoginCompleteResponse)
 async def login_complete(request: Request, auth_request: AuthenticationCompleteRequest):
-    """Completa la autenticacion con passkey y registra en historial de seguridad"""
+    """
+    Completa la autenticación con passkey y registra en historial de seguridad.
+    
+    ✅ SINGLE SESSION: Al autenticar correctamente, se revocan todas
+    las sesiones anteriores del usuario.
+    """
     
     credential_id = auth_request.id
     
@@ -536,7 +576,7 @@ async def login_complete(request: Request, auth_request: AuthenticationCompleteR
     await log_login_history(
         user_id=user_id,
         email=email,
-        login_type="passkey",  # 👈 TIPO ESPECÍFICO PARA PASSKEY
+        login_type="passkey",
         ip_address=client_info["ip_address"],
         user_agent=client_info["user_agent"],
         device_info=client_info,
@@ -557,7 +597,7 @@ async def login_complete(request: Request, auth_request: AuthenticationCompleteR
     print(f"✅ [WebAuthn] Activity log registrado para {email}")
     
     # ============================================
-    # CREAR SESIÓN EN user_sessions
+    # ✅ CREAR SESIÓN EN user_sessions (SINGLE SESSION)
     # ============================================
     try:
         await create_user_session(request, user_id, email, access_token)

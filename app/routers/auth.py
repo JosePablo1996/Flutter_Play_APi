@@ -13,6 +13,14 @@ from ..auth import create_access_token, decode_access_token, get_password_hash
 from ..services.email_service import EmailService
 from ..services.device_alert import send_new_device_alert
 
+# ✅ NUEVO: Importar utilidades de sesión
+from ..utils.session_utils import (
+    revoke_all_user_sessions,
+    revoke_session_by_token,
+    get_session_config,
+    SESSION_TIMEOUT_MINUTES
+)
+
 # Cargar variables de entorno
 load_dotenv()
 
@@ -243,8 +251,17 @@ async def log_security_change(
         return None
 
 
+# ============================================
+# ✅ MODIFICADO: CREAR SESIÓN CON SINGLE SESSION
+# ============================================
+
 async def create_user_session(request: Request, user_id: str, email: str, session_token: str = None) -> dict:
-    """Crear una nueva sesión de usuario en user_sessions"""
+    """
+    Crear una nueva sesión de usuario en user_sessions.
+    
+    ✅ SINGLE SESSION: Revoca TODAS las sesiones anteriores del usuario
+    antes de crear la nueva. Esto garantiza que solo haya UNA sesión activa.
+    """
     try:
         from ..database import get_supabase_admin
         supabase_admin = get_supabase_admin()
@@ -254,19 +271,39 @@ async def create_user_session(request: Request, user_id: str, email: str, sessio
         if not session_token:
             session_token = secrets.token_urlsafe(64)
         
-        # Primero, eliminar sesiones existentes con el mismo token (evitar duplicados)
+        # ✅ PASO 1: REVOCAR TODAS LAS SESIONES ANTERIORES (SINGLE SESSION)
+        print(f"🔄 [CREATE_SESSION] Revocando sesiones anteriores para {email}...")
+        revoked_count = await revoke_all_user_sessions(
+            user_id=user_id,
+            except_token=None,  # Revocar TODAS (incluyendo si hay una con el mismo token)
+            reason="new_login"
+        )
+        
+        if revoked_count > 0:
+            print(f"✅ [CREATE_SESSION] Se revocaron {revoked_count} sesiones anteriores")
+            
+            # Registrar en activity_log
+            await log_activity(
+                user_id=user_id,
+                action="sessions_revoked_on_new_login",
+                details={
+                    "revoked_count": revoked_count,
+                    "new_device": client_info["device_name"],
+                    "reason": "single_session"
+                },
+                ip_address=client_info["ip_address"],
+                user_agent=client_info["user_agent"]
+            )
+        else:
+            print(f"ℹ️ [CREATE_SESSION] No había sesiones anteriores para revocar")
+        
+        # ✅ PASO 2: Eliminar sesión duplicada con el mismo token (por si acaso)
         try:
             supabase_admin.table("user_sessions").delete().eq("session_token", session_token).execute()
         except Exception as e:
             print(f"⚠️ [CREATE_SESSION] Error limpiando token duplicado: {str(e)}")
         
-        # Marcar otras sesiones como no actuales
-        try:
-            supabase_admin.table("user_sessions").update({"is_current": False}).eq("user_id", user_id).execute()
-            print(f"✅ [CREATE_SESSION] Sesiones anteriores marcadas como no actuales")
-        except Exception as e:
-            print(f"⚠️ [CREATE_SESSION] Error actualizando otras sesiones: {str(e)}")
-        
+        # ✅ PASO 3: Crear la nueva sesión marcada como is_current=True
         session_data = {
             "user_id": user_id,
             "email": email,
@@ -285,8 +322,12 @@ async def create_user_session(request: Request, user_id: str, email: str, sessio
         }
         
         result = supabase_admin.table("user_sessions").insert(session_data).execute()
-        print(f"✅ [CREATE_SESSION] Sesión creada para {email}")
+        print(f"✅ [CREATE_SESSION] Nueva sesión creada para {email}")
+        print(f"   Dispositivo: {session_data.get('device_name')}")
+        print(f"   Total sesiones activas: 1 (Single Session)")
+        
         return result.data[0] if result.data else None
+        
     except Exception as e:
         print(f"❌ [CREATE_SESSION] Error: {str(e)}")
         import traceback
@@ -352,35 +393,6 @@ async def check_password_reused(user_id: str, new_password: str) -> bool:
     except Exception as e:
         print(f"⚠️ [PASSWORD_HISTORY] Error al verificar: {str(e)}")
         return False
-
-
-async def revoke_all_user_sessions(user_id: str, current_token: str = None) -> int:
-    """Revocar todas las sesiones activas de un usuario"""
-    try:
-        supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
-        
-        count_response = supabase_admin.table("user_sessions")\
-            .select("id", count="exact")\
-            .eq("user_id", user_id)\
-            .execute()
-        
-        total_sessions = count_response.count if hasattr(count_response, 'count') else 0
-        
-        if current_token:
-            supabase_admin.table("user_sessions").delete()\
-                .eq("user_id", user_id)\
-                .neq("session_token", current_token)\
-                .execute()
-            deleted_count = total_sessions - 1
-        else:
-            supabase_admin.table("user_sessions").delete().eq("user_id", user_id).execute()
-            deleted_count = total_sessions
-        
-        print(f"✅ [SESSION_REVOKE] Se cerraron {deleted_count} sesiones del usuario {user_id}")
-        return deleted_count
-    except Exception as e:
-        print(f"⚠️ [SESSION_REVOKE] Error: {str(e)}")
-        return 0
 
 
 # ============================================
@@ -662,7 +674,7 @@ async def login(request: Request, user_data: UserLogin):
     access_token = create_access_token(data={"sub": user_id, "email": email, "role": user_role})
     print(f"✅ [LOGIN] Access token generado con rol: {user_role}")
     
-    # Crear sesión
+    # ✅ Crear sesión (Single Session: revoca todas las anteriores)
     await create_user_session(request, user_id, email, access_token)
     
     # ALERTA PARA NUEVO DISPOSITIVO
@@ -856,7 +868,7 @@ async def login_with_otp(request: Request, email: str, otp_code: str):
                 status="pending"
             )
             
-            # ✅ CORRECCIÓN: Devolver TokenResponse en lugar de dict
+            # ✅ Devolver TokenResponse en lugar de dict
             return TokenResponse(
                 access_token=None,
                 token_type="bearer",
@@ -877,6 +889,7 @@ async def login_with_otp(request: Request, email: str, otp_code: str):
     # ============================================
     access_token = create_access_token(data={"sub": user_id, "email": email, "role": user_role})
     
+    # ✅ Crear sesión (Single Session: revoca todas las anteriores)
     await create_user_session(request, user_id, email, access_token)
     
     # ALERTA PARA NUEVO DISPOSITIVO
@@ -1178,8 +1191,8 @@ async def reset_password_with_otp(request: Request, reset_token: str, new_passwo
         new_password_hash = get_password_hash(new_password)
         await add_password_to_history(user_id, new_password_hash)
         
-        # Cerrar todas las sesiones activas
-        sessions_revoked = await revoke_all_user_sessions(user_id, current_token=None)
+        # ✅ Cerrar todas las sesiones activas (Single Session)
+        sessions_revoked = await revoke_all_user_sessions(user_id, except_token=None, reason="password_reset")
         
         await log_security_change(
             user_id=user_id,
@@ -1329,8 +1342,8 @@ async def change_password(
     if auth_header.startswith("Bearer "):
         current_token = auth_header.replace("Bearer ", "")
     
-    # CERRAR TODAS LAS SESIONES ACTIVAS (incluyendo la actual)
-    sessions_revoked = await revoke_all_user_sessions(user_id, current_token=None)
+    # ✅ CERRAR TODAS LAS SESIONES ACTIVAS (Single Session - por seguridad)
+    sessions_revoked = await revoke_all_user_sessions(user_id, except_token=None, reason="password_change")
     
     # Registrar el cambio de seguridad exitoso
     await log_security_change(
@@ -1370,7 +1383,7 @@ async def logout(request: Request, current_user: dict = Depends(get_current_user
     email = current_user.get("email")
     client_info = get_client_info(request)
     
-    # Opcional: Eliminar la sesión actual de la base de datos
+    # ✅ Revocar la sesión actual usando session_utils
     try:
         auth_header = request.headers.get("authorization", "")
         current_token = None
@@ -1378,10 +1391,10 @@ async def logout(request: Request, current_user: dict = Depends(get_current_user
             current_token = auth_header.replace("Bearer ", "")
         
         if current_token:
-            supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
-            supabase_admin.table("user_sessions").delete().eq("session_token", current_token).execute()
+            await revoke_session_by_token(current_token, reason="logout")
+            print(f"✅ [LOGOUT] Sesión revocada para {email}")
     except Exception as e:
-        print(f"⚠️ [LOGOUT] Error eliminando sesión: {str(e)}")
+        print(f"⚠️ [LOGOUT] Error revocando sesión: {str(e)}")
     
     await log_activity(
         user_id=user_id,

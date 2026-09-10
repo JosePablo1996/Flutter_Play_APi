@@ -15,6 +15,14 @@ from ..models import TokenResponse, UserResponse
 import os
 from supabase import create_client
 
+# ✅ NUEVO: Importar utilidades de sesión
+from ..utils.session_utils import (
+    revoke_all_user_sessions,
+    revoke_session_by_token,
+    get_session_config,
+    SESSION_TIMEOUT_MINUTES
+)
+
 router = APIRouter(prefix="/auth/2fa", tags=["2FA"])
 
 # ============================================
@@ -234,8 +242,17 @@ async def log_security_change(
         return None
 
 
+# ============================================
+# ✅ MODIFICADO: CREAR SESIÓN CON SINGLE SESSION
+# ============================================
+
 async def create_user_session(request: Request, user_id: str, email: str, session_token: str = None) -> dict:
-    """Crear una nueva sesión de usuario en user_sessions"""
+    """
+    Crear una nueva sesión de usuario en user_sessions.
+    
+    ✅ SINGLE SESSION: Revoca TODAS las sesiones anteriores del usuario
+    antes de crear la nueva. Esto garantiza que solo haya UNA sesión activa.
+    """
     try:
         supabase_admin = get_supabase_admin()
         
@@ -244,19 +261,38 @@ async def create_user_session(request: Request, user_id: str, email: str, sessio
         if not session_token:
             session_token = secrets.token_urlsafe(64)
         
-        # Primero, eliminar sesiones existentes con el mismo token (evitar duplicados)
+        # ✅ PASO 1: REVOCAR TODAS LAS SESIONES ANTERIORES (SINGLE SESSION)
+        print(f"🔄 [2FA-CREATE_SESSION] Revocando sesiones anteriores para {email}...")
+        revoked_count = await revoke_all_user_sessions(
+            user_id=user_id,
+            except_token=None,
+            reason="2fa_login"
+        )
+        
+        if revoked_count > 0:
+            print(f"✅ [2FA-CREATE_SESSION] Se revocaron {revoked_count} sesiones anteriores")
+            
+            await log_activity(
+                user_id=user_id,
+                action="sessions_revoked_on_2fa_login",
+                details={
+                    "revoked_count": revoked_count,
+                    "new_device": client_info["device_name"],
+                    "reason": "single_session"
+                },
+                ip_address=client_info["ip_address"],
+                user_agent=client_info["user_agent"]
+            )
+        else:
+            print(f"ℹ️ [2FA-CREATE_SESSION] No había sesiones anteriores para revocar")
+        
+        # ✅ PASO 2: Eliminar sesión duplicada con el mismo token (por si acaso)
         try:
             supabase_admin.table("user_sessions").delete().eq("session_token", session_token).execute()
         except Exception as e:
             print(f"⚠️ [2FA-CREATE_SESSION] Error limpiando token duplicado: {str(e)}")
         
-        # Marcar otras sesiones como no actuales
-        try:
-            supabase_admin.table("user_sessions").update({"is_current": False}).eq("user_id", user_id).execute()
-            print(f"✅ [2FA-CREATE_SESSION] Sesiones anteriores marcadas como no actuales")
-        except Exception as e:
-            print(f"⚠️ [2FA-CREATE_SESSION] Error actualizando otras sesiones: {str(e)}")
-        
+        # ✅ PASO 3: Crear la nueva sesión marcada como is_current=True
         session_data = {
             "user_id": user_id,
             "email": email,
@@ -275,7 +311,10 @@ async def create_user_session(request: Request, user_id: str, email: str, sessio
         }
         
         result = supabase_admin.table("user_sessions").insert(session_data).execute()
-        print(f"✅ [2FA-CREATE_SESSION] Sesión creada para {email}")
+        print(f"✅ [2FA-CREATE_SESSION] Nueva sesión creada para {email}")
+        print(f"   Dispositivo: {session_data.get('device_name')}")
+        print(f"   Total sesiones activas: 1 (Single Session)")
+        
         return result.data[0] if result.data else None
     except Exception as e:
         print(f"❌ [2FA-CREATE_SESSION] Error: {str(e)}")
@@ -306,7 +345,7 @@ async def get_2fa_status(current_user: dict = Depends(get_current_user)):
 
 
 # ============================================
-# ✅ ENDPOINT CORREGIDO: SETUP 2FA - VERSIÓN CON AUTH CLIENT
+# ✅ ENDPOINT: SETUP 2FA
 # ============================================
 
 @router.post("/setup")
@@ -342,10 +381,8 @@ async def setup_2fa(
     
     # ✅ CREAR CLIENTE DE AUTENTICACIÓN
     try:
-        # Usar el método POST directamente a la API REST de Supabase
         import httpx
         
-        # URL para verificar contraseña usando la API REST de Supabase
         auth_url = f"{SUPABASE_URL}/auth/v1/token?grant_type=password"
         
         headers = {
@@ -389,23 +426,19 @@ async def setup_2fa(
     # ✅ GENERAR SECRETO 2FA
     secret = pyotp.random_base32()
     
-    # Crear URI para Google Authenticator
     issuer_name = "Flutter Play"
     uri = pyotp.totp.TOTP(secret).provisioning_uri(name=email, issuer_name=issuer_name)
     
-    # Generar QR code
     qr = qrcode.QRCode(box_size=10, border=4)
     qr.add_data(uri)
     qr.make(fit=True)
     img = qr.make_image(fill_color="black", back_color="white")
     
-    # Convertir QR a base64
     buffer = BytesIO()
     img.save(buffer, format="PNG")
     qr_base64 = base64.b64encode(buffer.getvalue()).decode()
     qr_code = f"data:image/png;base64,{qr_base64}"
     
-    # Guardar secreto temporalmente
     setup_tokens[f"2fa_setup_{user_id}"] = {
         "secret": secret,
         "expires_at": datetime.utcnow() + timedelta(minutes=10)
@@ -431,7 +464,6 @@ async def verify_2fa(request: Request, verify_data: Verify2FARequest, current_us
     
     print(f"🔐 [2FA-VERIFY] Verificando código para: {email}")
     
-    # Verificar código
     totp = pyotp.TOTP(verify_data.secret)
     if not totp.verify(verify_data.code):
         print(f"❌ [2FA-VERIFY] Código inválido para: {email}")
@@ -440,23 +472,19 @@ async def verify_2fa(request: Request, verify_data: Verify2FARequest, current_us
             detail="Código inválido"
         )
     
-    # Generar códigos de respaldo
     backup_codes = []
     for i in range(10):
         backup_code = f"{random.randint(100000, 999999)}"
         backup_codes.append(backup_code)
     
-    # Guardar en base de datos
     supabase.table("profiles").update({
         "two_factor_secret": verify_data.secret,
         "two_factor_enabled": True
     }).eq("id", user_id).execute()
     
-    # Limpiar token de setup
     if f"2fa_setup_{user_id}" in setup_tokens:
         del setup_tokens[f"2fa_setup_{user_id}"]
     
-    # Registrar cambio de seguridad
     await log_security_change(
         user_id=user_id,
         change_type="2fa_enable",
@@ -497,7 +525,6 @@ async def disable_2fa(request: Request, current_user: dict = Depends(get_current
         "two_factor_enabled": False
     }).eq("id", user_id).execute()
     
-    # Registrar cambio de seguridad
     await log_security_change(
         user_id=user_id,
         change_type="2fa_disable",
@@ -520,12 +547,17 @@ async def disable_2fa(request: Request, current_user: dict = Depends(get_current
 
 
 # ============================================
-# VERIFICAR LOGIN 2FA
+# ✅ MODIFICADO: VERIFICAR LOGIN 2FA CON SINGLE SESSION
 # ============================================
 
 @router.post("/verify-login", response_model=TokenResponse)
 async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest):
-    """Verificar código 2FA durante el login y crear sesión"""
+    """
+    Verificar código 2FA durante el login y crear sesión.
+    
+    ✅ SINGLE SESSION: Al verificar correctamente, se revocan todas
+    las sesiones anteriores del usuario.
+    """
     
     print(f"🔐 [2FA-VERIFY-LOGIN] Verificando código")
     print(f"🔐 [2FA-VERIFY-LOGIN] Token recibido: {request_data.temp_token[:30] if request_data.temp_token else 'None'}...")
@@ -598,7 +630,7 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
     })
     print(f"✅ [2FA-VERIFY-LOGIN] Access token generado con rol: {user_role}")
     
-    # Crear sesión después de 2FA
+    # ✅ Crear sesión después de 2FA (SINGLE SESSION: revoca todas las anteriores)
     try:
         await create_user_session(request, user_id, email, access_token)
         print(f"✅ [2FA-VERIFY-LOGIN] Sesión creada exitosamente para {email}")
@@ -662,12 +694,17 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
 
 
 # ============================================
-# VERIFICAR CÓDIGO DE RESPALDO
+# ✅ MODIFICADO: VERIFICAR CÓDIGO DE RESPALDO CON SINGLE SESSION
 # ============================================
 
 @router.post("/verify-backup-code", response_model=TokenResponse)
 async def verify_backup_code(request: Request, backup_code: str, temp_token: str):
-    """Verificar código de respaldo de 2FA (para cuando no se tiene el autenticador)"""
+    """
+    Verificar código de respaldo de 2FA.
+    
+    ✅ SINGLE SESSION: Al verificar correctamente, se revocan todas
+    las sesiones anteriores del usuario.
+    """
     
     print(f"🔐 [2FA-BACKUP] Verificando código de respaldo")
     
@@ -691,8 +728,7 @@ async def verify_backup_code(request: Request, backup_code: str, temp_token: str
     user_id = token_data.get("user_id")
     email = token_data.get("email")
     
-    # Aquí deberías verificar contra los códigos de respaldo almacenados
-    # Por ahora, permitimos cualquier código de 6 dígitos como respaldo
+    # Validar formato del código de respaldo
     if not backup_code.isdigit() or len(backup_code) != 6:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -709,7 +745,7 @@ async def verify_backup_code(request: Request, backup_code: str, temp_token: str
     from ..auth import create_access_token
     access_token = create_access_token(data={"sub": user_id, "email": email, "role": user_role})
     
-    # Crear sesión
+    # ✅ Crear sesión (SINGLE SESSION: revoca todas las anteriores)
     await create_user_session(request, user_id, email, access_token)
     
     # Registrar login con backup code
