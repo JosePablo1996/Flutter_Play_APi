@@ -1,46 +1,69 @@
-# Framework principal
+# ============================================
+# FRAMEWORK PRINCIPAL
+# ============================================
 fastapi==0.115.6
 uvicorn==0.34.0
 
-# Base de datos Supabase
+# ============================================
+# BASE DE DATOS SUPABASE
+# ============================================
 supabase==2.7.0
 
-# Variables de entorno
+# ============================================
+# VARIABLES DE ENTORNO
+# ============================================
 python-dotenv==1.0.1
 
-# Validación de datos
+# ============================================
+# VALIDACIÓN DE DATOS
+# ============================================
 pydantic==2.10.4
 email-validator==2.2.0
 
-# Procesamiento de formularios
+# ============================================
+# PROCESAMIENTO DE FORMULARIOS
+# ============================================
 python-multipart==0.0.20
 
-# Cliente HTTP
+# ============================================
+# CLIENTE HTTP
+# ============================================
 httpx==0.27.2
 
-# Autenticación JWT
+# ============================================
+# AUTENTICACIÓN JWT
+# ============================================
 python-jose[cryptography]==3.3.0
 
-# Hashing de contraseñas
+# ============================================
+# HASHING DE CONTRASEÑAS
+# ============================================
 passlib[bcrypt]==1.7.4
 
-# Envío de emails
+# ============================================
+# ENVÍO DE EMAILS
+# ============================================
 sendgrid==6.12.3
 
 # ============================================
-# 2FA (Autenticación de Dos Factores)
+# 2FA (AUTENTICACIÓN DE DOS FACTORES)
 # ============================================
 pyotp==2.9.0              # Generación y verificación de códigos TOTP
 qrcode==7.4.2             # Generación de códigos QR
 pillow==10.4.0            # Procesamiento de imágenes (requerido por qrcode)
 
 # ============================================
-# DETECCIÓN AVANZADA DE DISPOSITIVOS (NUEVO en v2.6.0)
+# DETECCIÓN AVANZADA DE DISPOSITIVOS
 # ============================================
 user-agents==2.2.0        # Parseo avanzado de User-Agent para detectar marca y modelo
 
 # ============================================
-# Utilidades adicionales (opcionales)
+# ✅ REDIS (Script #4 bloque 1 — OTP / 2FA / WebAuthn)
+# ============================================
+redis==5.2.1              # Almacén temporal con TTL (OTP, temp_tokens, challenges)
+
+# ============================================
+# UTILIDADES ADICIONALES (OPCIONALES)
 # ============================================
 # python-dateutil==2.9.0   # Manejo avanzado de fechas
 # pytest==8.3.4            # Testing

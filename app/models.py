@@ -1,29 +1,80 @@
 # backend/app/models.py
-from pydantic import BaseModel, EmailStr, Field
-from typing import Optional
+"""
+Modelos Pydantic centralizados de la aplicación.
+
+Este archivo es la ÚNICA fuente de verdad para modelos de request/response.
+NO dupliques modelos en routers. Importa siempre desde aquí:
+
+    from ..models import UserResponse, TokenResponse
+
+Autor: Equipo Flutter Play
+Versión: 3.0.0 (consolidado)
+"""
+
+from pydantic import BaseModel, EmailStr, Field, ConfigDict
+from typing import Optional, List, Dict, Any
 from datetime import datetime
+from enum import Enum
+
 
 # ============================================
-# MODELOS DE AUTENTICACIÓN
+# ENUMS COMPARTIDOS
+# ============================================
+
+class UserRole(str, Enum):
+    """Roles de usuario en el sistema"""
+    USER = "user"
+    ADMIN = "admin"
+
+
+class LoginType(str, Enum):
+    """Tipos de inicio de sesión registrados"""
+    PASSWORD = "password"
+    OTP = "otp"
+    TWO_FA = "2fa"
+    BACKUP_CODE = "backup_code"
+    PASSKEY = "passkey"
+
+
+# ============================================
+# AUTENTICACIÓN — REQUEST
 # ============================================
 
 class UserRegister(BaseModel):
-    """Modelo para registro de usuario"""
+    """Registro de nuevo usuario"""
     email: EmailStr
-    password: str = Field(..., min_length=6)
-    full_name: str = Field(..., min_length=2)
-    student_id: Optional[str] = None
-    university: Optional[str] = None
+    password: str = Field(..., min_length=6, max_length=128)
+    full_name: str = Field(..., min_length=2, max_length=100)
+    student_id: Optional[str] = Field(None, max_length=50)
+    university: Optional[str] = Field(None, max_length=150)
 
 
 class UserLogin(BaseModel):
-    """Modelo para inicio de sesión"""
+    """Login tradicional con email + contraseña"""
     email: EmailStr
-    password: str
+    password: str = Field(..., min_length=1)
 
+
+class RefreshTokenRequest(BaseModel):
+    """Solicitud para renovar access token"""
+    refresh_token: str = Field(..., min_length=10)
+
+
+class ChangePasswordRequest(BaseModel):
+    """Cambio de contraseña autenticado"""
+    current_password: str = Field(..., min_length=1)
+    new_password: str = Field(..., min_length=8, max_length=128)
+
+
+# ============================================
+# AUTENTICACIÓN — RESPONSE
+# ============================================
 
 class UserResponse(BaseModel):
-    """Modelo de respuesta para información del usuario"""
+    """
+    Respuesta estándar de usuario.
+    Único modelo — NO duplicar en routers.
+    """
     id: str
     email: str
     full_name: Optional[str] = None
@@ -35,77 +86,111 @@ class UserResponse(BaseModel):
     monthly_budget: float = 1000.0
     role: str = "user"
     two_factor_enabled: bool = False
+    biometric_enabled: bool = False
+    notifications_enabled: bool = True
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
 
+    model_config = ConfigDict(from_attributes=True)
+
 
 class TokenResponse(BaseModel):
-    """Modelo de respuesta para autenticación"""
-    access_token: Optional[str] = None  # ✅ HACER OPCIONAL para soportar 2FA
-    token_type: str = "bearer"
+    """
+    Respuesta de autenticación con soporte para:
+    - Refresh token (nuevo en v3.0)
+    - 2FA (requires_2fa + temp_token)
+    - Expiración explícita (expires_in en segundos)
+    """
+    access_token: Optional[str] = None
     refresh_token: Optional[str] = None
+    token_type: str = "bearer"
+    expires_in: Optional[int] = None          # segundos hasta expirar access_token
     user: UserResponse
     requires_2fa: Optional[bool] = False
     temp_token: Optional[str] = None
-    message: Optional[str] = "Autenticación exitosa"  # ✅ AGREGADO campo message
+    message: Optional[str] = "Autenticación exitosa"
+
+
+class RefreshResponse(BaseModel):
+    """Respuesta del endpoint /auth/refresh"""
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int
 
 
 # ============================================
-# MODELOS DE 2FA
+# 2FA (TWO-FACTOR AUTHENTICATION)
 # ============================================
 
 class TwoFactorSetupResponse(BaseModel):
-    """Respuesta para configuración de 2FA"""
+    """Respuesta al iniciar setup de 2FA"""
     secret: str
     qr_code: str
     manual_key: str
 
 
 class TwoFactorVerifyRequest(BaseModel):
-    """Solicitud para verificar código 2FA"""
-    code: str
+    """Verificación del código 2FA durante setup"""
+    code: str = Field(..., min_length=6, max_length=6)
     secret: str
 
 
 class TwoFactorVerifyLoginRequest(BaseModel):
-    """Solicitud para verificar 2FA durante login"""
-    code: str
+    """Verificación del código 2FA durante login"""
+    code: str = Field(..., min_length=6, max_length=6)
     temp_token: str
 
 
 class TwoFactorStatusResponse(BaseModel):
-    """Respuesta de estado de 2FA"""
+    """Estado actual de 2FA del usuario"""
     enabled: bool
 
 
 # ============================================
-# MODELOS DE GASTOS
+# PERFIL
+# ============================================
+
+class ProfileUpdate(BaseModel):
+    """Actualización de perfil (todos los campos opcionales)"""
+    full_name: Optional[str] = Field(None, min_length=2, max_length=100)
+    student_id: Optional[str] = Field(None, max_length=50)
+    university: Optional[str] = Field(None, max_length=150)
+    currency: Optional[str] = Field(None, max_length=3)
+    monthly_budget: Optional[float] = Field(None, ge=0)
+    avatar_url: Optional[str] = None
+    banner_url: Optional[str] = None
+    biometric_enabled: Optional[bool] = None
+    notifications_enabled: Optional[bool] = None
+
+
+# ============================================
+# GASTOS
 # ============================================
 
 class ExpenseCreate(BaseModel):
-    """Modelo para crear un gasto"""
+    """Creación de gasto"""
     name: str = Field(..., min_length=1, max_length=100)
     amount: float = Field(..., gt=0)
     date: str
-    category: str
-    description: Optional[str] = None
+    category: str = Field(..., min_length=1, max_length=50)
+    description: Optional[str] = Field(None, max_length=500)
     is_recurring: bool = False
     recurrence_pattern: Optional[str] = None
 
 
 class ExpenseUpdate(BaseModel):
-    """Modelo para actualizar un gasto"""
-    name: Optional[str] = None
-    amount: Optional[float] = None
+    """Actualización de gasto (todos opcionales)"""
+    name: Optional[str] = Field(None, min_length=1, max_length=100)
+    amount: Optional[float] = Field(None, gt=0)
     date: Optional[str] = None
-    category: Optional[str] = None
-    description: Optional[str] = None
+    category: Optional[str] = Field(None, min_length=1, max_length=50)
+    description: Optional[str] = Field(None, max_length=500)
     is_recurring: Optional[bool] = None
     recurrence_pattern: Optional[str] = None
 
 
 class ExpenseResponse(BaseModel):
-    """Modelo de respuesta para gastos"""
+    """Respuesta de gasto"""
     id: str
     user_id: str
     name: str
@@ -114,39 +199,41 @@ class ExpenseResponse(BaseModel):
     category: str
     description: Optional[str] = None
     receipt_url: Optional[str] = None
-    is_recurring: bool
+    is_recurring: bool = False
     recurrence_pattern: Optional[str] = None
     created_at: str
     updated_at: str
 
+    model_config = ConfigDict(from_attributes=True)
+
 
 class ExpenseStatsResponse(BaseModel):
-    """Modelo de estadísticas de gastos"""
+    """Estadísticas agregadas de gastos"""
     total: float
     count: int
     average: float
 
 
 # ============================================
-# MODELOS DE CATEGORÍAS
+# CATEGORÍAS
 # ============================================
 
 class CategoryCreate(BaseModel):
-    """Modelo para crear una categoría"""
+    """Creación de categoría personalizada"""
     name: str = Field(..., min_length=2, max_length=50)
     icon: str = Field(..., min_length=1, max_length=10)
-    color: str = Field(..., pattern=r'^#[0-9A-Fa-f]{6}$')
+    color: str = Field(..., pattern=r"^#[0-9A-Fa-f]{6}$")
 
 
 class CategoryUpdate(BaseModel):
-    """Modelo para actualizar una categoría"""
-    name: Optional[str] = None
-    icon: Optional[str] = None
-    color: Optional[str] = Field(None, pattern=r'^#[0-9A-Fa-f]{6}$')
+    """Actualización de categoría"""
+    name: Optional[str] = Field(None, min_length=2, max_length=50)
+    icon: Optional[str] = Field(None, min_length=1, max_length=10)
+    color: Optional[str] = Field(None, pattern=r"^#[0-9A-Fa-f]{6}$")
 
 
 class CategoryResponse(BaseModel):
-    """Modelo de respuesta para categorías"""
+    """Respuesta de categoría"""
     id: str
     name: str
     icon: str
@@ -156,37 +243,44 @@ class CategoryResponse(BaseModel):
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
 
+    model_config = ConfigDict(from_attributes=True)
+
 
 # ============================================
-# MODELOS DE PRESUPUESTOS
+# PRESUPUESTOS
 # ============================================
 
 class BudgetCreate(BaseModel):
-    """Modelo para crear un presupuesto"""
-    category: str
+    """Creación de presupuesto"""
+    category: str = Field(..., min_length=1, max_length=50)
     amount: float = Field(..., gt=0)
     period: str = "monthly"
 
 
 class BudgetUpdate(BaseModel):
-    """Modelo para actualizar un presupuesto"""
-    amount: Optional[float] = None
+    """Actualización de presupuesto"""
+    amount: Optional[float] = Field(None, gt=0)
     period: Optional[str] = None
+    daily_budget: Optional[float] = Field(None, ge=0)
+    monthly_budget: Optional[float] = Field(None, ge=0)
 
 
 class BudgetResponse(BaseModel):
-    """Modelo de respuesta para presupuestos"""
+    """Respuesta básica de presupuesto"""
     id: str
     user_id: str
     category: str
     amount: float
     period: str
+    daily_budget: Optional[float] = None
+    monthly_budget: Optional[float] = None
+    icon: Optional[str] = None
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
 
 
 class BudgetWithSpent(BaseModel):
-    """Modelo de presupuesto con gasto actual"""
+    """Presupuesto con gasto actual calculado"""
     id: str
     user_id: str
     category: str
@@ -197,33 +291,39 @@ class BudgetWithSpent(BaseModel):
     remaining: float
     isOverBudget: bool
     isNearLimit: bool
+    daily_spent: Optional[float] = None
+    daily_remaining: Optional[float] = None
+    daily_percentage: Optional[float] = None
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
 
 
 # ============================================
-# MODELOS DE PERFIL
+# TRANSACCIONES RÁPIDAS
 # ============================================
 
-class ProfileUpdate(BaseModel):
-    """Modelo para actualizar perfil"""
-    full_name: Optional[str] = None
-    student_id: Optional[str] = None
-    university: Optional[str] = None
-    currency: Optional[str] = None
-    monthly_budget: Optional[float] = None
-    avatar_url: Optional[str] = None
-    banner_url: Optional[str] = None
-    biometric_enabled: Optional[bool] = None
-    notifications_enabled: Optional[bool] = None
+class QuickTransactionCreate(BaseModel):
+    """Transacción rápida 1-Tap"""
+    amount: float = Field(..., gt=0)
+    category: str = Field(..., min_length=2, max_length=50)
+    notes: Optional[str] = Field(None, max_length=200)
+    date: Optional[str] = None
+
+
+class QuickTransactionResponse(BaseModel):
+    """Respuesta de transacción rápida"""
+    success: bool
+    transaction_id: str
+    message: str
+    new_balance: Optional[float] = None
 
 
 # ============================================
-# MODELOS DE SESIONES
+# SESIONES
 # ============================================
 
 class SessionResponse(BaseModel):
-    """Modelo de respuesta para sesión activa"""
+    """Sesión activa del usuario"""
     id: str
     device_name: str
     device_type: str
@@ -237,57 +337,77 @@ class SessionResponse(BaseModel):
 
 
 class LoginHistoryResponse(BaseModel):
-    """Modelo de respuesta para historial de login"""
+    """Registro de inicio de sesión"""
     id: str
     login_type: str
-    ip_address: str
-    device_name: str
-    device_type: str
-    browser: str
-    os: str
-    location: str
+    ip_address: Optional[str] = None
+    device_name: Optional[str] = None
+    device_type: Optional[str] = None
+    browser: Optional[str] = None
+    os: Optional[str] = None
+    location: Optional[str] = None
     status: str
     created_at: str
 
 
 class SecurityChangeResponse(BaseModel):
-    """Modelo de respuesta para cambios de seguridad"""
+    """Cambio de seguridad (contraseña, 2FA, etc.)"""
     id: str
     change_type: str
     old_value: Optional[str] = None
     new_value: Optional[str] = None
-    ip_address: str
-    location: str
+    ip_address: Optional[str] = None
+    location: Optional[str] = None
     status: str
     created_at: str
 
 
 class ActivityLogResponse(BaseModel):
-    """Modelo de respuesta para actividad del usuario"""
+    """Actividad general del usuario"""
     id: str
     action: str
-    details: Optional[dict] = None
-    ip_address: str
-    location: str
+    details: Optional[Dict[str, Any]] = None
+    ip_address: Optional[str] = None
+    location: Optional[str] = None
     status: str
     created_at: str
 
 
 class SecurityStatsResponse(BaseModel):
-    """Modelo de estadísticas de seguridad"""
+    """Estadísticas agregadas de seguridad"""
     total_logins: int
     unique_devices: int
-    last_login: Optional[dict] = None
+    last_login: Optional[Dict[str, Any]] = None
     security_score: int
-    recommendations: list[str]
+    recommendations: List[str] = Field(default_factory=list)
+    has_passkey: bool = False
+
+
+class TimeoutCheckResponse(BaseModel):
+    """Estado de timeout de la sesión"""
+    is_expired: bool
+    is_revoked: bool
+    minutes_remaining: float
+    seconds_remaining: int
+    show_warning: bool
+    last_activity: Optional[str] = None
+    reason: Optional[str] = None
+
+
+class ExtendSessionResponse(BaseModel):
+    """Respuesta al extender sesión"""
+    message: str
+    extended: bool
+    timeout_minutes: int
+    new_last_activity: str
 
 
 # ============================================
-# MODELOS DE WEBAUTHN (PASSKEYS)
+# WEBAUTHN (PASSKEYS)
 # ============================================
 
 class PasskeyCredentialResponse(BaseModel):
-    """Modelo de respuesta para credenciales Passkey"""
+    """Passkey registrada del usuario"""
     id: str
     name: str
     createdAt: str
@@ -295,65 +415,73 @@ class PasskeyCredentialResponse(BaseModel):
 
 
 class WebAuthnRegistrationBeginResponse(BaseModel):
-    """Respuesta para inicio de registro WebAuthn"""
-    publicKey: dict
+    """Opciones para iniciar registro WebAuthn"""
+    publicKey: Dict[str, Any]
 
 
 class WebAuthnRegistrationCompleteRequest(BaseModel):
     """Solicitud para completar registro WebAuthn"""
     id: str
     type: str
-    response: dict
-
-
-class WebAuthnLoginBeginRequest(BaseModel):
-    """Solicitud para inicio de autenticación WebAuthn"""
-    email: str
+    response: Dict[str, Any]
 
 
 class WebAuthnLoginBeginResponse(BaseModel):
-    """Respuesta para inicio de autenticación WebAuthn"""
-    publicKey: dict
+    """Opciones para iniciar autenticación WebAuthn"""
+    publicKey: Dict[str, Any]
 
 
 class WebAuthnLoginCompleteRequest(BaseModel):
     """Solicitud para completar autenticación WebAuthn"""
     id: str
     type: str
-    response: dict
+    response: Dict[str, Any]
 
 
 # ============================================
-# MODELOS DE NOTIFICACIONES
+# NOTIFICACIONES
 # ============================================
 
 class NotificationResponse(BaseModel):
-    """Modelo de respuesta para notificaciones"""
+    """Notificación del usuario"""
     id: str
     type: str
     title: str
     message: str
-    data: Optional[dict] = None
+    data: Optional[Dict[str, Any]] = None
     read: bool = False
     created_at: str
 
 
 # ============================================
-# MODELOS DE ADMINISTRACIÓN
+# ADMINISTRACIÓN
 # ============================================
 
 class AdminUserUpdate(BaseModel):
-    """Modelo para que admin actualice usuarios"""
-    role: Optional[str] = None
-    full_name: Optional[str] = None
+    """Actualización de usuario por admin"""
+    role: Optional[str] = Field(None, pattern=r"^(user|admin)$")
+    full_name: Optional[str] = Field(None, min_length=2, max_length=100)
     email: Optional[EmailStr] = None
 
 
 class AdminUserResponse(BaseModel):
-    """Respuesta para admin sobre usuarios"""
+    """Respuesta de admin sobre usuarios"""
     id: str
     email: str
     full_name: Optional[str] = None
     role: str
     created_at: Optional[str] = None
     last_login: Optional[str] = None
+
+
+# ============================================
+# METAS DE AHORRO — RE-EXPORT DESDE models_goals
+# ============================================
+# Los modelos de metas viven en models_goals/goal.py
+# para mantener cohesión del dominio. Aquí NO se duplican.
+#
+# Si necesitas importarlos:
+#   from ..models_goals import SavingGoalResponse, SavingGoalCreate, ...
+#
+# Los enums PriorityLevel, GoalStatus, AutoSaveFrequency y TransactionType
+# también están en models_goals.
