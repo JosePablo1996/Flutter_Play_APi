@@ -39,11 +39,11 @@ async def get_current_user(
     if not user_id:
         raise HTTPException(status_code=401, detail="Token inválido: no user_id")
 
-    # ✅ CORREGIDO: buscar SIEMPRE por id (nunca por email)
-    from app.database import get_supabase_client
-    supabase = get_supabase_client()
+    # ✅ Usar cliente admin para evitar bloqueo de RLS al validar JWT propios
+    from app.database import get_supabase_admin
+    supabase_admin = get_supabase_admin()
 
-    result = supabase.table("profiles").select("*").eq("id", user_id).execute()
+    result = supabase_admin.table("profiles").select("*").eq("id", user_id).execute()
 
     if not result.data:
         print(f"❌ [AUTH_UTILS] Usuario {user_id} no encontrado en BD")
