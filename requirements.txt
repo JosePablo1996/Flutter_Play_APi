@@ -40,6 +40,10 @@ python-jose[cryptography]==3.3.0
 # HASHING DE CONTRASEÑAS
 # ============================================
 passlib[bcrypt]==1.7.4
+bcrypt==3.2.2             # ⬅️ FIX: pin a 3.2.2 (compatible con passlib 1.7.4)
+                          #    bcrypt 4.x/5.x rompe passlib con:
+                          #    - AttributeError: module 'bcrypt' has no attribute '__about__'
+                          #    - ValueError: password cannot be longer than 72 bytes
 
 # ============================================
 # ENVÍO DE EMAILS
