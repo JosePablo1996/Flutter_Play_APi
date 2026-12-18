@@ -2,6 +2,10 @@
 """
 Router de autenticación.
 
+Cambios v3.4.1 (Fix full_name en registro/login):
+- ✅ /register usa upsert(..., on_conflict="id") en profiles para evitar que triggers de Supabase dejen full_name con el prefijo del email
+- ✅ /login lee user_metadata.full_name antes de usar email.split("@")[0] como fallback
+
 Cambios v3.4.0 (Hardening pre-Flutter):
 - ✅ Rate Limiting (slowapi) aplicado en endpoints críticos
 - ✅ Importación corregida: limiter desde extensions.py (evita import circular)
@@ -116,7 +120,7 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
 # ============================================
 
 @router.post("/register", response_model=TokenResponse)
-@limiter.limit("3/minute") # ⬅️ RATE LIMIT: 3 registros por minuto por IP
+@limiter.limit("3/minute")  # ⬅️ RATE LIMIT: 3 registros por minuto por IP
 async def register(request: Request, user_data: UserRegister):
     print(f"📝 [REGISTER] {user_data.email}")
 
@@ -154,7 +158,7 @@ async def register(request: Request, user_data: UserRegister):
 
     try:
         supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
-        supabase_admin.table("profiles").insert({
+        supabase_admin.table("profiles").upsert({
             "id": user_id,
             "email": email,
             "full_name": user_data.full_name,
@@ -165,8 +169,8 @@ async def register(request: Request, user_data: UserRegister):
             "two_factor_secret": None,
             "created_at": utcnow().isoformat(),
             "updated_at": utcnow().isoformat(),
-        }).execute()
-        print(f"✅ [REGISTER] Perfil creado")
+        }, on_conflict="id").execute()
+        print(f"✅ [REGISTER] Perfil creado/actualizado con full_name='{user_data.full_name}'")
     except Exception as e:
         print(f"⚠️ [REGISTER] Error perfil: {e}")
 
@@ -216,7 +220,7 @@ async def register(request: Request, user_data: UserRegister):
 # ============================================
 
 @router.post("/login", response_model=TokenResponse)
-@limiter.limit("5/minute") # ⬅️ RATE LIMIT: 5 intentos por minuto por IP
+@limiter.limit("5/minute")  # ⬅️ RATE LIMIT: 5 intentos por minuto por IP
 async def login(request: Request, user_data: UserLogin):
     print(f"🔐 [LOGIN] {user_data.email}")
     client_info = get_client_info(request)
@@ -249,6 +253,7 @@ async def login(request: Request, user_data: UserLogin):
         result = response.json()
         user_id = result.get("user", {}).get("id")
         email = result.get("user", {}).get("email")
+        user_meta = result.get("user", {}).get("user_metadata") or {}
         print(f"✅ [LOGIN] Auth OK: {user_id}")
 
     profile = {}
@@ -258,10 +263,11 @@ async def login(request: Request, user_data: UserLogin):
         if profile_res.data:
             profile = profile_res.data[0]
         else:
+            fallback_name = user_meta.get("full_name") or user_data.email.split("@")[0]
             new_profile = {
                 "id": user_id,
                 "email": email,
-                "full_name": user_data.email.split("@")[0],
+                "full_name": fallback_name,
                 "role": "user",
                 "two_factor_enabled": False,
                 "created_at": utcnow().isoformat(),
@@ -374,7 +380,7 @@ async def login(request: Request, user_data: UserLogin):
 # ============================================
 
 @router.post("/login-otp-request")
-@limiter.limit("3/minute") # ⬅️ RATE LIMIT: 3 peticiones OTP por minuto
+@limiter.limit("3/minute")  # ⬅️ RATE LIMIT: 3 peticiones OTP por minuto
 async def login_otp_request(request: Request, email: str):
     supabase = create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
     client_info = get_client_info(request)
@@ -431,7 +437,7 @@ async def login_otp_request(request: Request, email: str):
 
 
 @router.post("/login-with-otp", response_model=TokenResponse)
-@limiter.limit("5/minute") # ⬅️ RATE LIMIT: 5 intentos OTP por minuto
+@limiter.limit("5/minute")  # ⬅️ RATE LIMIT: 5 intentos OTP por minuto
 async def login_with_otp(request: Request, email: str, otp_code: str):
     client_info = get_client_info(request)
     storage_key = f"login_{email}"
@@ -574,7 +580,7 @@ async def login_with_otp(request: Request, email: str, otp_code: str):
 # ============================================
 
 @router.post("/refresh", response_model=RefreshResponse)
-@limiter.limit("10/minute") # ⬅️ RATE LIMIT: 10 refresh por minuto
+@limiter.limit("10/minute")  # ⬅️ RATE LIMIT: 10 refresh por minuto
 async def refresh_access_token(request: Request, body: RefreshTokenRequest):
     """
     Renueva el access token usando un refresh token válido.
@@ -728,7 +734,7 @@ async def verify_2fa_token(temp_token: str):
 # ============================================
 
 @router.post("/request-otp")
-@limiter.limit("3/minute") # ⬅️ RATE LIMIT: 3 OTPs de recuperación por minuto
+@limiter.limit("3/minute")  # ⬅️ RATE LIMIT: 3 OTPs de recuperación por minuto
 async def request_otp(request: Request, email: str):
     supabase = create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
     client_info = get_client_info(request)
@@ -771,7 +777,7 @@ async def request_otp(request: Request, email: str):
 
 
 @router.post("/verify-otp")
-@limiter.limit("5/minute") # ⬅️ RATE LIMIT: 5 intentos de verificación
+@limiter.limit("5/minute")  # ⬅️ RATE LIMIT: 5 intentos de verificación
 async def verify_otp(request: Request, email: str, otp_code: str):
     client_info = get_client_info(request)
 
