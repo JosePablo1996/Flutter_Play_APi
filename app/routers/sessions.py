@@ -2,6 +2,10 @@
 """
 Router de Sesiones.
 
+Cambios v3.2.5:
+- ✅ /security-stats consulta también `biometric_credentials` activas para `has_passkey`
+- ✅ Puntaje de seguridad considera credenciales biométricas activas (tope 100)
+
 Cambios v3.2.4 (Script #2.4 bloque 2):
 - ✅ Helpers migrados a services/activity_logger.py + services/session_manager.py
 - ✅ Eliminadas ~350 líneas duplicadas (detector de dispositivos y logs)
@@ -13,17 +17,14 @@ Cambios previos:
 """
 
 from fastapi import APIRouter, HTTPException, status, Depends, Request
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import List, Optional
 from pydantic import BaseModel
-import secrets
 
-from ..database import get_supabase_client, get_supabase_admin
+from ..database import get_supabase_admin
 from ..dependencies import get_current_user
 from ..services.activity_logger import (
     log_activity,
-    log_login_history,
-    log_security_change,
 )
 from ..services.session_manager import (
     get_client_info,
@@ -35,11 +36,9 @@ from ..utils.session_utils import (
     update_session_activity,
     check_session_timeout,
     revoke_session,
-    revoke_session_by_token,
     revoke_all_user_sessions,
     revoke_expired_session,
     get_active_sessions,
-    get_session_by_token,
     get_session_config,
     SESSION_TIMEOUT_MINUTES,
 )
@@ -643,7 +642,7 @@ async def get_security_stats(current_user: dict = Depends(get_current_user)):
             .execute()
 
         unique_device_keys = set()
-        for d in devices.data:
+        for d in devices.data or []:
             device_type = d.get("device_type", "unknown")
             os_name = d.get("os", "unknown")
             key = f"{device_type}|{os_name}"
@@ -674,15 +673,37 @@ async def get_security_stats(current_user: dict = Depends(get_current_user)):
                 "ip": last_login_item.get("ip_address"),
             }
 
-        # Passkey status
-        passkey_response = supabase.table("passkeys").select("id", count="exact").eq("user_id", user_id).execute()
-        has_passkey = passkey_response.count > 0 if hasattr(passkey_response, 'count') else False
+        # Passkey / Biometría activa (WebAuthn passkeys + credencial biométrica persistente)
+        passkey_response = (
+            supabase.table("passkeys")
+            .select("id", count="exact")
+            .eq("user_id", user_id)
+            .execute()
+        )
+        has_webauthn_passkey = (passkey_response.count or 0) > 0 if hasattr(passkey_response, "count") else False
+
+        has_biometric_credential = False
+        try:
+            biometric_response = (
+                supabase.table("biometric_credentials")
+                .select("id")
+                .eq("user_id", user_id)
+                .eq("is_active", True)
+                .is_("revoked_at", "null")
+                .limit(1)
+                .execute()
+            )
+            has_biometric_credential = bool(biometric_response.data)
+        except Exception as bio_err:
+            print(f"⚠️ [SECURITY_STATS] Biometría no consultable: {bio_err}")
+
+        has_passkey = has_webauthn_passkey or has_biometric_credential
 
         # 2FA status
         profile_response = supabase.table("profiles").select("two_factor_enabled").eq("id", user_id).execute()
         two_factor_enabled = False
         if profile_response.data:
-            two_factor_enabled = profile_response.data[0].get("two_factor_enabled", False)
+            two_factor_enabled = bool(profile_response.data[0].get("two_factor_enabled", False))
 
         # Security score
         security_score = 40
@@ -718,6 +739,7 @@ async def get_security_stats(current_user: dict = Depends(get_current_user)):
             "security_score": security_score,
             "recommendations": recommendations,
             "has_passkey": has_passkey,
+            "has_biometric": has_biometric_credential,
         }
 
     except Exception as e:
@@ -729,6 +751,7 @@ async def get_security_stats(current_user: dict = Depends(get_current_user)):
             "security_score": 0,
             "recommendations": ["No se pudieron cargar las estadísticas de seguridad"],
             "has_passkey": False,
+            "has_biometric": False,
         }
 
 
