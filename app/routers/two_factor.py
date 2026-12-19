@@ -2,32 +2,29 @@
 """
 Router de 2FA (Autenticación de Dos Factores).
 
+Cambios v3.2.2:
+- ✅ get_2fa_status, verify_2fa y disable_2fa usan get_supabase_admin() para evitar bloqueos de RLS
+- ✅ Validación explícita de filas actualizadas en /verify y /disable
+
 Cambios v3.2.1 (Script #2.2 bloque 2):
 - ✅ Helpers migrados a services/activity_logger.py + services/session_manager.py
 - ✅ Eliminadas ~180 líneas duplicadas
 - ✅ Cero cambios de contrato (endpoints y responses idénticos)
-
-Cambios previos:
-- v3.1.1 (Script #4 bloque 1): setup_store con Redis o memoria
-- v3.0.x: /verify-login y /verify-backup-code emiten refresh_token
 """
 
 from fastapi import APIRouter, HTTPException, status, Depends, Request
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pydantic import BaseModel
 import pyotp
 import qrcode
 import base64
-import secrets
 import random
 from io import BytesIO
 import os
 import httpx
-from supabase import create_client
 
 from .auth import get_current_user, two_factor_tokens
 from ..database import get_supabase_client, get_supabase_admin
-from ..services.email_service import EmailService
 from ..models import TokenResponse, UserResponse
 from ..auth import (
     issue_tokens,
@@ -49,12 +46,6 @@ from ..services.session_manager import (
 # ✅ Script #4 bloque 1: setup_store con Redis o memoria
 from ..services.temp_store import setup_store, put_setup_2fa
 
-from ..utils.session_utils import (
-    revoke_all_user_sessions,
-    revoke_session_by_token,
-    get_session_config,
-    SESSION_TIMEOUT_MINUTES,
-)
 from ..utils.datetime_utils import utcnow
 
 router = APIRouter(prefix="/auth/2fa", tags=["2FA"])
@@ -89,11 +80,16 @@ setup_tokens = setup_store
 @router.get("/status")
 async def get_2fa_status(current_user: dict = Depends(get_current_user)):
     """Obtener estado de 2FA del usuario."""
-    supabase = get_supabase_client()
+    supabase_admin = get_supabase_admin()
     user_id = current_user.get("sub")
     email = current_user.get("email")
 
-    response = supabase.table("profiles").select("two_factor_enabled").eq("id", user_id).execute()
+    response = (
+        supabase_admin.table("profiles")
+        .select("two_factor_enabled")
+        .eq("id", user_id)
+        .execute()
+    )
     enabled = bool(response.data and response.data[0].get("two_factor_enabled", False))
 
     print(f"🔐 [2FA-STATUS] {email} - 2FA: {enabled}")
@@ -188,7 +184,7 @@ async def verify_2fa(
     current_user: dict = Depends(get_current_user),
 ):
     """Verificar código y activar 2FA."""
-    supabase = get_supabase_client()
+    supabase_admin = get_supabase_admin()
     user_id = current_user.get("sub")
     email = current_user.get("email")
     client_info = get_client_info(request)
@@ -205,10 +201,22 @@ async def verify_2fa(
 
     backup_codes = [f"{random.randint(100000, 999999)}" for _ in range(10)]
 
-    supabase.table("profiles").update({
-        "two_factor_secret": verify_data.secret,
-        "two_factor_enabled": True,
-    }).eq("id", user_id).execute()
+    update_res = (
+        supabase_admin.table("profiles")
+        .update({
+            "two_factor_secret": verify_data.secret,
+            "two_factor_enabled": True,
+        })
+        .eq("id", user_id)
+        .execute()
+    )
+
+    if not update_res.data:
+        print(f"❌ [2FA-VERIFY] No se actualizó el perfil para: {user_id}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="No se pudo persistir el estado de 2FA en el perfil",
+        )
 
     # ✅ Cleanup del setup pendiente
     setup_tokens.pop(f"2fa_setup_{user_id}", None)
@@ -240,17 +248,29 @@ async def disable_2fa(
     current_user: dict = Depends(get_current_user),
 ):
     """Desactivar 2FA."""
-    supabase = get_supabase_client()
+    supabase_admin = get_supabase_admin()
     user_id = current_user.get("sub")
     email = current_user.get("email")
     client_info = get_client_info(request)
 
     print(f"🔐 [2FA-DISABLE] Desactivando 2FA para: {email}")
 
-    supabase.table("profiles").update({
-        "two_factor_secret": None,
-        "two_factor_enabled": False,
-    }).eq("id", user_id).execute()
+    update_res = (
+        supabase_admin.table("profiles")
+        .update({
+            "two_factor_secret": None,
+            "two_factor_enabled": False,
+        })
+        .eq("id", user_id)
+        .execute()
+    )
+
+    if not update_res.data:
+        print(f"❌ [2FA-DISABLE] No se actualizó el perfil para: {user_id}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="No se pudo desactivar el estado de 2FA en el perfil",
+        )
 
     await log_security_change(
         user_id=user_id,
@@ -284,11 +304,13 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
     ✅ Emite par completo (access + refresh) con rotación Single Session.
     """
     print(f"🔐 [2FA-VERIFY-LOGIN] Verificando código")
-    print(f"🔐 [2FA-VERIFY-LOGIN] Token recibido: {request_data.temp_token[:30] if request_data.temp_token else 'None'}...")
+    print(
+        f"🔐 [2FA-VERIFY-LOGIN] Token recibido: "
+        f"{request_data.temp_token[:30] if request_data.temp_token else 'None'}..."
+    )
 
     client_info = get_client_info(request)
 
-    # Buscar token temporal (usar `in` para que funcione con Redis y dict)
     if request_data.temp_token not in two_factor_tokens:
         print(f"❌ [2FA-VERIFY-LOGIN] Token no encontrado")
         raise HTTPException(
@@ -299,7 +321,6 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
     token_data = two_factor_tokens[request_data.temp_token]
     print(f"✅ [2FA-VERIFY-LOGIN] Token encontrado para: {token_data.get('email')}")
 
-    # Verificar expiración (fallback en memoria; Redis ya expiró el key)
     if token_data.get("expires_at") and utcnow() > token_data["expires_at"]:
         print(f"❌ [2FA-VERIFY-LOGIN] Token expirado")
         two_factor_tokens.pop(request_data.temp_token, None)
@@ -314,7 +335,6 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
 
     print(f"🔐 [2FA-VERIFY-LOGIN] Verificando código para: {email}")
 
-    # Verificar código 2FA
     totp = pyotp.TOTP(secret)
     if not totp.verify(request_data.code):
         token_data["attempts"] = token_data.get("attempts", 0) + 1
@@ -329,7 +349,6 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
                 detail="Demasiados intentos fallidos. Por favor, inicia sesión nuevamente",
             )
 
-        # Persistir intentos incrementados (funciona con Redis y memoria)
         two_factor_tokens[request_data.temp_token] = token_data
 
         raise HTTPException(
@@ -337,7 +356,6 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
             detail=f"Código inválido. Te quedan {remaining} intentos",
         )
 
-    # Obtener perfil con rol
     supabase = get_supabase_client()
     profile_res = supabase.table("profiles").select("*").eq("id", user_id).execute()
     profile = profile_res.data[0] if profile_res.data else {}
@@ -345,18 +363,15 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
     user_role = profile.get("role", "user")
     print(f"🔐 [2FA-VERIFY-LOGIN] Rol: {user_role}")
 
-    # ✅ Emitir par completo
     access_token, refresh_token = issue_tokens(user_id, email, user_role)
     print(f"✅ [2FA-VERIFY-LOGIN] Par de tokens emitido")
 
-    # Crear sesión (Single Session) con reason="2fa_login"
     try:
         await create_user_session(request, user_id, email, access_token, reason="2fa_login")
         print(f"✅ [2FA-VERIFY-LOGIN] Sesión creada")
     except Exception as e:
         print(f"⚠️ [2FA-VERIFY-LOGIN] Error creando sesión: {e}")
 
-    # Guardar refresh token
     store_refresh_token(
         user_id=user_id,
         raw_token=refresh_token,
@@ -367,7 +382,6 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
     )
     print(f"✅ [2FA-VERIFY-LOGIN] Refresh token guardado")
 
-    # Registrar login
     try:
         await log_login_history(
             user_id=user_id,
@@ -392,7 +406,6 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
     except Exception as e:
         print(f"⚠️ [2FA-VERIFY-LOGIN] Error activity: {e}")
 
-    # Cleanup token temporal
     two_factor_tokens.pop(request_data.temp_token, None)
 
     print(f"✅ [2FA-VERIFY-LOGIN] Login completo para: {email}")
@@ -414,7 +427,9 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
             avatar_url=profile.get("avatar_url"),
             banner_url=profile.get("banner_url"),
             currency=profile.get("currency", "USD"),
-            monthly_budget=float(profile.get("monthly_budget", 1000)) if profile.get("monthly_budget") else 1000.0,
+            monthly_budget=float(profile.get("monthly_budget", 1000))
+            if profile.get("monthly_budget")
+            else 1000.0,
             role=user_role,
             two_factor_enabled=True,
         ),
@@ -458,26 +473,21 @@ async def verify_backup_code(
     user_id = token_data.get("user_id")
     email = token_data.get("email")
 
-    # Validar formato
     if not backup_code.isdigit() or len(backup_code) != 6:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Código de respaldo inválido",
         )
 
-    # Obtener perfil
     supabase = get_supabase_client()
     profile_res = supabase.table("profiles").select("*").eq("id", user_id).execute()
     profile = profile_res.data[0] if profile_res.data else {}
     user_role = profile.get("role", "user")
 
-    # ✅ Emitir par completo
     access_token, refresh_token = issue_tokens(user_id, email, user_role)
 
-    # Crear sesión (Single Session) con reason="2fa_backup_code"
     await create_user_session(request, user_id, email, access_token, reason="2fa_backup_code")
 
-    # Guardar refresh token
     store_refresh_token(
         user_id=user_id,
         raw_token=refresh_token,
@@ -487,7 +497,6 @@ async def verify_backup_code(
         user_agent=client_info["user_agent"],
     )
 
-    # Registrar login
     await log_login_history(
         user_id=user_id,
         email=email,
@@ -526,7 +535,9 @@ async def verify_backup_code(
             avatar_url=profile.get("avatar_url"),
             banner_url=profile.get("banner_url"),
             currency=profile.get("currency", "USD"),
-            monthly_budget=float(profile.get("monthly_budget", 1000)) if profile.get("monthly_budget") else 1000.0,
+            monthly_budget=float(profile.get("monthly_budget", 1000))
+            if profile.get("monthly_budget")
+            else 1000.0,
             role=user_role,
             two_factor_enabled=True,
         ),

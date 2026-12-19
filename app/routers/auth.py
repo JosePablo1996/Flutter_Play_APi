@@ -2,6 +2,9 @@
 """
 Router de autenticación.
 
+Cambios v3.4.2:
+- ✅ /me consulta profiles con supabase_admin y devuelve two_factor_enabled en UserResponse
+
 Cambios v3.4.1 (Fix full_name en registro/login):
 - ✅ /register usa upsert(..., on_conflict="id") en profiles para evitar que triggers de Supabase dejen full_name con el prefijo del email
 - ✅ /login lee user_metadata.full_name antes de usar email.split("@")[0] como fallback
@@ -9,16 +12,11 @@ Cambios v3.4.1 (Fix full_name en registro/login):
 Cambios v3.4.0 (Hardening pre-Flutter):
 - ✅ Rate Limiting (slowapi) aplicado en endpoints críticos
 - ✅ Importación corregida: limiter desde extensions.py (evita import circular)
-
-Cambios previos:
-- v3.2.0: Helpers migrados a services/activity_logger.py + services/session_manager.py
-- v3.1.0: OTP/2FA con temp_store (Redis o memoria)
-- v3.0.x: Refresh token con rotación, logout revoca refresh tokens
 """
 
 from fastapi import APIRouter, HTTPException, status, Depends, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from datetime import datetime, timedelta
+from datetime import timedelta
 from supabase import create_client
 import os
 import httpx
@@ -42,10 +40,8 @@ from ..auth import (
     create_access_token,
     decode_access_token,
     get_password_hash,
-    verify_password,
     issue_tokens,
     store_refresh_token,
-    verify_refresh_token,
     revoke_refresh_token,
     revoke_all_user_refresh_tokens,
     add_password_to_history,
@@ -77,8 +73,6 @@ from ..services.temp_store import (
 from ..utils.session_utils import (
     revoke_all_user_sessions,
     revoke_session_by_token,
-    get_session_config,
-    SESSION_TIMEOUT_MINUTES,
 )
 from ..utils.datetime_utils import utcnow
 
@@ -211,6 +205,7 @@ async def register(request: Request, user_data: UserRegister):
             student_id=user_data.student_id,
             university=user_data.university,
             role="user",
+            two_factor_enabled=False,
         ),
     )
 
@@ -279,9 +274,10 @@ async def login(request: Request, user_data: UserLogin):
         print(f"⚠️ [LOGIN] Perfil: {e}")
 
     user_role = profile.get("role", "user")
+    two_factor_enabled = bool(profile.get("two_factor_enabled", False))
 
     # 2FA
-    if profile.get("two_factor_enabled", False):
+    if two_factor_enabled:
         secret = profile.get("two_factor_secret")
         if secret:
             temp_token = secrets.token_urlsafe(32)
@@ -315,6 +311,7 @@ async def login(request: Request, user_data: UserLogin):
                     full_name=profile.get("full_name"),
                     avatar_url=profile.get("avatar_url"),
                     role=user_role,
+                    two_factor_enabled=True,
                 ),
             )
 
@@ -371,6 +368,7 @@ async def login(request: Request, user_data: UserLogin):
             currency=profile.get("currency", "USD"),
             monthly_budget=float(profile.get("monthly_budget", 1000)),
             role=user_role,
+            two_factor_enabled=two_factor_enabled,
         ),
     )
 
@@ -476,14 +474,15 @@ async def login_with_otp(request: Request, email: str, otp_code: str):
     user_id = otp_data["user_id"]
     otp_storage.pop(storage_key, None)
 
-    supabase = create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
-    profile_res = supabase.table("profiles").select("*").eq("id", user_id).execute()
+    supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+    profile_res = supabase_admin.table("profiles").select("*").eq("id", user_id).execute()
     profile = profile_res.data[0] if profile_res.data else {}
 
     user_role = profile.get("role", "user")
+    two_factor_enabled = bool(profile.get("two_factor_enabled", False))
 
     # 2FA
-    if profile.get("two_factor_enabled", False):
+    if two_factor_enabled:
         secret = profile.get("two_factor_secret")
         if secret:
             temp_token = secrets.token_urlsafe(32)
@@ -517,6 +516,7 @@ async def login_with_otp(request: Request, email: str, otp_code: str):
                     full_name=profile.get("full_name"),
                     avatar_url=profile.get("avatar_url"),
                     role=user_role,
+                    two_factor_enabled=True,
                 ),
             )
 
@@ -571,6 +571,7 @@ async def login_with_otp(request: Request, email: str, otp_code: str):
             currency=profile.get("currency", "USD"),
             monthly_budget=float(profile.get("monthly_budget", 1000)),
             role=user_role,
+            two_factor_enabled=two_factor_enabled,
         ),
     )
 
@@ -642,8 +643,13 @@ async def refresh_access_token(request: Request, body: RefreshTokenRequest):
 async def get_me(current_user: dict = Depends(get_current_user)):
     print(f"👤 [ME] {current_user.get('email')}")
 
+    if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Error de conexión",
+        )
+
     try:
-        supabase = create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
         supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
     except Exception:
         raise HTTPException(
@@ -660,7 +666,7 @@ async def get_me(current_user: dict = Depends(get_current_user)):
             detail="Token inválido: no user_id",
         )
 
-    response = supabase.table("profiles").select("*").eq("id", user_id).execute()
+    response = supabase_admin.table("profiles").select("*").eq("id", user_id).execute()
 
     if not response.data:
         profile_data = {
@@ -702,6 +708,7 @@ async def get_me(current_user: dict = Depends(get_current_user)):
         currency=profile.get("currency", "USD"),
         monthly_budget=float(profile.get("monthly_budget", 1000)),
         role=profile.get("role", "user"),
+        two_factor_enabled=bool(profile.get("two_factor_enabled", False)),
     )
 
 
@@ -1045,3 +1052,5 @@ async def logout(request: Request, current_user: dict = Depends(get_current_user
         "message": "Sesión cerrada correctamente",
         "refresh_tokens_revoked": revoked,
     }
+
+
