@@ -2,6 +2,10 @@
 """
 Router de autenticación.
 
+Cambios v3.4.3:
+- ✅ /login-otp-request y /login-with-otp normalizan email (.strip().lower())
+- ✅ /login-with-otp emite sesión directa sin exigir 2FA (método alternativo)
+
 Cambios v3.4.2:
 - ✅ /me consulta profiles con supabase_admin y devuelve two_factor_enabled en UserResponse
 
@@ -41,6 +45,7 @@ from ..auth import (
     decode_access_token,
     get_password_hash,
     issue_tokens,
+    verify_refresh_token,
     store_refresh_token,
     revoke_refresh_token,
     revoke_all_user_refresh_tokens,
@@ -116,7 +121,8 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
 @router.post("/register", response_model=TokenResponse)
 @limiter.limit("3/minute")  # ⬅️ RATE LIMIT: 3 registros por minuto por IP
 async def register(request: Request, user_data: UserRegister):
-    print(f"📝 [REGISTER] {user_data.email}")
+    normalized_email = user_data.email.strip().lower()
+    print(f"📝 [REGISTER] {normalized_email}")
 
     url = f"{SUPABASE_URL}/auth/v1/signup"
     headers = {
@@ -124,7 +130,7 @@ async def register(request: Request, user_data: UserRegister):
         "Content-Type": "application/json",
     }
     data = {
-        "email": user_data.email,
+        "email": normalized_email,
         "password": user_data.password,
         "data": {"full_name": user_data.full_name},
     }
@@ -147,7 +153,7 @@ async def register(request: Request, user_data: UserRegister):
 
         result = response.json()
         user_id = result.get("user", {}).get("id")
-        email = result.get("user", {}).get("email")
+        email = (result.get("user", {}).get("email") or normalized_email).strip().lower()
         print(f"✅ [REGISTER] ID: {user_id}")
 
     try:
@@ -217,7 +223,8 @@ async def register(request: Request, user_data: UserRegister):
 @router.post("/login", response_model=TokenResponse)
 @limiter.limit("5/minute")  # ⬅️ RATE LIMIT: 5 intentos por minuto por IP
 async def login(request: Request, user_data: UserLogin):
-    print(f"🔐 [LOGIN] {user_data.email}")
+    normalized_email = user_data.email.strip().lower()
+    print(f"🔐 [LOGIN] {normalized_email}")
     client_info = get_client_info(request)
 
     url = f"{SUPABASE_URL}/auth/v1/token?grant_type=password"
@@ -225,7 +232,7 @@ async def login(request: Request, user_data: UserLogin):
         "apikey": SUPABASE_ANON_KEY,
         "Content-Type": "application/json",
     }
-    data = {"email": user_data.email, "password": user_data.password}
+    data = {"email": normalized_email, "password": user_data.password}
 
     async with httpx.AsyncClient() as client:
         response = await client.post(url, headers=headers, json=data)
@@ -233,7 +240,7 @@ async def login(request: Request, user_data: UserLogin):
         if response.status_code != 200:
             await log_login_history(
                 user_id="unknown",
-                email=user_data.email,
+                email=normalized_email,
                 login_type="password",
                 ip_address=client_info["ip_address"],
                 user_agent=client_info["user_agent"],
@@ -247,7 +254,7 @@ async def login(request: Request, user_data: UserLogin):
 
         result = response.json()
         user_id = result.get("user", {}).get("id")
-        email = result.get("user", {}).get("email")
+        email = (result.get("user", {}).get("email") or normalized_email).strip().lower()
         user_meta = result.get("user", {}).get("user_metadata") or {}
         print(f"✅ [LOGIN] Auth OK: {user_id}")
 
@@ -258,7 +265,7 @@ async def login(request: Request, user_data: UserLogin):
         if profile_res.data:
             profile = profile_res.data[0]
         else:
-            fallback_name = user_meta.get("full_name") or user_data.email.split("@")[0]
+            fallback_name = user_meta.get("full_name") or email.split("@")[0]
             new_profile = {
                 "id": user_id,
                 "email": email,
@@ -380,12 +387,13 @@ async def login(request: Request, user_data: UserLogin):
 @router.post("/login-otp-request")
 @limiter.limit("3/minute")  # ⬅️ RATE LIMIT: 3 peticiones OTP por minuto
 async def login_otp_request(request: Request, email: str):
-    supabase = create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
+    normalized_email = email.strip().lower()
+    supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
     client_info = get_client_info(request)
 
-    user = supabase.table("profiles").select(
+    user = supabase_admin.table("profiles").select(
         "id, email, full_name, avatar_url, role"
-    ).eq("email", email).execute()
+    ).ilike("email", normalized_email).execute()
 
     if not user.data:
         raise HTTPException(
@@ -395,11 +403,12 @@ async def login_otp_request(request: Request, email: str):
 
     user_data = user.data[0]
     user_id = user_data["id"]
+    user_email = (user_data.get("email") or normalized_email).strip().lower()
     user_name = user_data.get("full_name", "usuario")
 
     otp_code = str(random.randint(100000, 999999))
 
-    put_otp(f"login_{email}", {
+    put_otp(f"login_{user_email}", {
         "code": otp_code,
         "expires_at": utcnow() + timedelta(minutes=10),
         "user_id": user_id,
@@ -407,7 +416,7 @@ async def login_otp_request(request: Request, email: str):
         "purpose": "login",
     })
 
-    sent = await EmailService.send_login_otp_email(email, otp_code, user_name)
+    sent = await EmailService.send_login_otp_email(user_email, otp_code, user_name)
     if not sent:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -426,7 +435,7 @@ async def login_otp_request(request: Request, email: str):
         "message": "Código OTP enviado a tu correo electrónico",
         "user": {
             "id": user_id,
-            "email": email,
+            "email": user_email,
             "full_name": user_name,
             "avatar_url": user_data.get("avatar_url"),
             "role": user_data.get("role", "user"),
@@ -437,8 +446,10 @@ async def login_otp_request(request: Request, email: str):
 @router.post("/login-with-otp", response_model=TokenResponse)
 @limiter.limit("5/minute")  # ⬅️ RATE LIMIT: 5 intentos OTP por minuto
 async def login_with_otp(request: Request, email: str, otp_code: str):
+    normalized_email = email.strip().lower()
+    clean_otp = otp_code.strip()
     client_info = get_client_info(request)
-    storage_key = f"login_{email}"
+    storage_key = f"login_{normalized_email}"
 
     if storage_key not in otp_storage:
         raise HTTPException(
@@ -462,7 +473,7 @@ async def login_with_otp(request: Request, email: str, otp_code: str):
             detail="Demasiados intentos fallidos",
         )
 
-    if otp_data["code"] != otp_code:
+    if otp_data["code"] != clean_otp:
         otp_data["attempts"] += 1
         otp_storage[storage_key] = otp_data
         remaining = 5 - otp_data["attempts"]
@@ -480,50 +491,12 @@ async def login_with_otp(request: Request, email: str, otp_code: str):
 
     user_role = profile.get("role", "user")
     two_factor_enabled = bool(profile.get("two_factor_enabled", False))
+    user_email = (profile.get("email") or normalized_email).strip().lower()
 
-    # 2FA
-    if two_factor_enabled:
-        secret = profile.get("two_factor_secret")
-        if secret:
-            temp_token = secrets.token_urlsafe(32)
+    # Método alternativo OTP: emitir par de tokens directamente sin pedir 2FA
+    access_token, refresh_token = issue_tokens(user_id, user_email, user_role)
 
-            put_tfa_token(temp_token, {
-                "secret": secret,
-                "user_id": user_id,
-                "email": email,
-                "expires_at": utcnow() + timedelta(minutes=5),
-                "attempts": 0,
-            })
-
-            await log_login_history(
-                user_id=user_id,
-                email=email,
-                login_type="otp_2fa_pending",
-                ip_address=client_info["ip_address"],
-                user_agent=client_info["user_agent"],
-                device_info=client_info,
-                status="pending",
-            )
-            return TokenResponse(
-                access_token=None,
-                refresh_token=None,
-                requires_2fa=True,
-                temp_token=temp_token,
-                message="Se requiere autenticación de dos factores",
-                user=UserResponse(
-                    id=user_id,
-                    email=email,
-                    full_name=profile.get("full_name"),
-                    avatar_url=profile.get("avatar_url"),
-                    role=user_role,
-                    two_factor_enabled=True,
-                ),
-            )
-
-    # Sin 2FA → emitir tokens
-    access_token, refresh_token = issue_tokens(user_id, email, user_role)
-
-    await create_user_session(request, user_id, email, access_token, reason="new_login")
+    await create_user_session(request, user_id, user_email, access_token, reason="new_login")
     store_refresh_token(
         user_id=user_id,
         raw_token=refresh_token,
@@ -540,7 +513,7 @@ async def login_with_otp(request: Request, email: str, otp_code: str):
 
     await log_login_history(
         user_id=user_id,
-        email=email,
+        email=user_email,
         login_type="otp",
         ip_address=client_info["ip_address"],
         user_agent=client_info["user_agent"],
@@ -560,9 +533,10 @@ async def login_with_otp(request: Request, email: str, otp_code: str):
         refresh_token=refresh_token,
         token_type="bearer",
         expires_in=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        requires_2fa=False,
         user=UserResponse(
             id=user_id,
-            email=email,
+            email=user_email,
             full_name=profile.get("full_name"),
             student_id=profile.get("student_id"),
             university=profile.get("university"),
@@ -587,7 +561,7 @@ async def refresh_access_token(request: Request, body: RefreshTokenRequest):
     Renueva el access token usando un refresh token válido.
     Rotación: revoca el refresh viejo y emite uno nuevo.
     """
-    print(f"🔄 [REFRESH] Solicitud de renovación")
+    print("🔄 [REFRESH] Solicitud de renovación")
 
     row = verify_refresh_token(body.refresh_token)
     if not row:
@@ -743,30 +717,32 @@ async def verify_2fa_token(temp_token: str):
 @router.post("/request-otp")
 @limiter.limit("3/minute")  # ⬅️ RATE LIMIT: 3 OTPs de recuperación por minuto
 async def request_otp(request: Request, email: str):
-    supabase = create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
+    normalized_email = email.strip().lower()
+    supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
     client_info = get_client_info(request)
 
-    user = supabase.table("profiles").select(
+    user = supabase_admin.table("profiles").select(
         "id, email, full_name"
-    ).eq("email", email).execute()
+    ).ilike("email", normalized_email).execute()
 
     if not user.data:
         return {"message": "Si el email está registrado, recibirás un código OTP"}
 
     user_data = user.data[0]
     user_id = user_data["id"]
+    user_email = (user_data.get("email") or normalized_email).strip().lower()
     user_name = user_data.get("full_name", "usuario")
 
     otp_code = str(random.randint(100000, 999999))
 
-    put_otp(email, {
+    put_otp(user_email, {
         "code": otp_code,
         "expires_at": utcnow() + timedelta(minutes=10),
         "user_id": user_id,
         "attempts": 0,
     })
 
-    sent = await EmailService.send_otp_email(email, otp_code, user_name)
+    sent = await EmailService.send_otp_email(user_email, otp_code, user_name)
     if not sent:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -786,31 +762,33 @@ async def request_otp(request: Request, email: str):
 @router.post("/verify-otp")
 @limiter.limit("5/minute")  # ⬅️ RATE LIMIT: 5 intentos de verificación
 async def verify_otp(request: Request, email: str, otp_code: str):
+    normalized_email = email.strip().lower()
+    clean_otp = otp_code.strip()
     client_info = get_client_info(request)
 
-    if email not in otp_storage:
+    if normalized_email not in otp_storage:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Código OTP no encontrado",
         )
 
-    otp_data = otp_storage[email]
+    otp_data = otp_storage[normalized_email]
 
     if otp_data.get("expires_at") and utcnow() > otp_data["expires_at"]:
-        otp_storage.pop(email, None)
+        otp_storage.pop(normalized_email, None)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Código expirado",
         )
     if otp_data["attempts"] >= 5:
-        otp_storage.pop(email, None)
+        otp_storage.pop(normalized_email, None)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Demasiados intentos",
         )
-    if otp_data["code"] != otp_code:
+    if otp_data["code"] != clean_otp:
         otp_data["attempts"] += 1
-        otp_storage[email] = otp_data
+        otp_storage[normalized_email] = otp_data
         remaining = 5 - otp_data["attempts"]
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -818,11 +796,11 @@ async def verify_otp(request: Request, email: str, otp_code: str):
         )
 
     reset_token = create_access_token(
-        data={"sub": otp_data["user_id"], "email": email, "purpose": "password_reset"},
+        data={"sub": otp_data["user_id"], "email": normalized_email, "purpose": "password_reset"},
         expires_delta=timedelta(minutes=15),
     )
 
-    otp_storage.pop(email, None)
+    otp_storage.pop(normalized_email, None)
 
     await log_activity(
         user_id=otp_data["user_id"],
@@ -850,7 +828,6 @@ async def reset_password_with_otp(
         )
 
     user_id = payload.get("sub")
-    email = payload.get("email")
 
     if len(new_password) < 8:
         raise HTTPException(
@@ -908,7 +885,7 @@ async def reset_password_with_otp(
 async def forgot_password(request: Request, email: str):
     supabase = create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
     try:
-        supabase.auth.reset_password_for_email(email)
+        supabase.auth.reset_password_for_email(email.strip().lower())
     except Exception:
         pass
     return {"message": "Si el email está registrado, recibirás un enlace de recuperación"}
@@ -1052,5 +1029,3 @@ async def logout(request: Request, current_user: dict = Depends(get_current_user
         "message": "Sesión cerrada correctamente",
         "refresh_tokens_revoked": revoked,
     }
-
-
