@@ -8,25 +8,6 @@ Diseño:
 
 API compatible con dict (get, set, pop, __getitem__, __setitem__,
 __contains__, __delitem__) para que los routers no cambien su lógica.
-
-Uso:
-    from app.services.temp_store import otp_store, tfa_store, put_otp, put_tfa_token
-
-    # Escritura con TTL automático (recomendado):
-    put_otp("login_a@b.com", {"code": "123456", "user_id": "...", "attempts": 0})
-
-    # Lectura normal (funciona como dict):
-    data = otp_store.get("login_a@b.com")
-
-    # Borrar:
-    otp_store.pop("login_a@b.com", None)
-
-    # Membresía:
-    if "login_a@b.com" in otp_store:
-        ...
-
-Autor: Equipo Flutter Play
-Versión: 1.0.0 (Script #4 bloque 1)
 """
 
 import json
@@ -76,11 +57,6 @@ class InMemoryStore:
     """
     Dict con TTL. Se usa cuando REDIS_URL no está configurado.
     Solo apto para desarrollo / single-worker.
-
-    - Limpia expirados automáticamente cada 60s.
-    - `set(..., ttl_seconds=N)` aplica TTL.
-    - `__setitem__` NO aplica TTL (para compatibilidad con código existente
-      que gestiona expiración manualmente vía `expires_at` en el value).
     """
 
     def __init__(self, name: str = "default"):
@@ -89,7 +65,6 @@ class InMemoryStore:
         self._last_cleanup = time.time()
 
     def _maybe_cleanup(self) -> None:
-        """Limpia expirados cada 60s para no crecer indefinidamente."""
         now = time.time()
         if now - self._last_cleanup < 60:
             return
@@ -163,6 +138,16 @@ class RedisStore:
     def _key(self, key: str) -> str:
         return f"{self._prefix}:{key}"
 
+    def _ensure_alive(self) -> None:
+        try:
+            self._client.ping()
+        except Exception:
+            global _redis_client
+            _redis_client = None
+            client = _get_redis_client()
+            if client is not None:
+                self._client = client
+
     def get(self, key: str, default: Any = None) -> Any:
         try:
             raw = self._client.get(self._key(key))
@@ -171,6 +156,7 @@ class RedisStore:
             return _from_json(raw)
         except Exception as e:
             print(f"⚠️ [REDIS] Error get({key}): {e}")
+            self._ensure_alive()
             return default
 
     def set(self, key: str, value: Any, ttl_seconds: Optional[int] = None) -> None:
@@ -182,6 +168,7 @@ class RedisStore:
                 self._client.set(self._key(key), payload)
         except Exception as e:
             print(f"⚠️ [REDIS] Error set({key}): {e}")
+            self._ensure_alive()
 
     def pop(self, key: str, default: Any = None) -> Any:
         value = self.get(key, default)
@@ -237,12 +224,6 @@ _redis_client = None
 
 
 def _get_redis_client():
-    """
-    Devuelve el cliente Redis o None si:
-    - REDIS_URL no está configurada.
-    - Redis no responde al PING.
-    - La librería `redis` no está instalada.
-    """
     global _redis_client
     if _redis_client is not None:
         return _redis_client
@@ -250,9 +231,13 @@ def _get_redis_client():
         return None
     try:
         import redis
-        _redis_client = redis.from_url(REDIS_URL, decode_responses=True)
+        _redis_client = redis.from_url(
+            REDIS_URL,
+            decode_responses=True,
+            socket_connect_timeout=5,
+            socket_timeout=5,
+        )
         _redis_client.ping()
-        # Ocultar password en el log
         safe_url = REDIS_URL.split("@")[-1] if "@" in REDIS_URL else REDIS_URL
         print(f"✅ [TEMP_STORE] Redis conectado ({safe_url})")
         return _redis_client
@@ -263,7 +248,6 @@ def _get_redis_client():
 
 
 def _make_store(name: str):
-    """Crea el store adecuado (Redis o InMemory) según configuración."""
     client = _get_redis_client()
     if client:
         return RedisStore(client, prefix=f"app:{name}")
@@ -271,7 +255,7 @@ def _make_store(name: str):
 
 
 # ============================================
-# STORES EXPORTADOS (importables desde routers)
+# STORES EXPORTADOS
 # ============================================
 
 otp_store = _make_store("otp")
@@ -284,29 +268,25 @@ setup_store = _make_store("setup_2fa")
 # HELPERS DE ALTO NIVEL (TTL estándar)
 # ============================================
 
-OTP_TTL_SECONDS = 10 * 60          # 10 minutos (login + reset)
-TFA_TTL_SECONDS = 5 * 60           # 5 minutos (temp_token durante login)
-WEBAUTHN_TTL_SECONDS = 5 * 60      # 5 minutos (challenge)
-SETUP_2FA_TTL_SECONDS = 10 * 60    # 10 minutos (setup en progreso)
+OTP_TTL_SECONDS = 10 * 60
+TFA_TTL_SECONDS = 5 * 60
+WEBAUTHN_TTL_SECONDS = 5 * 60
+SETUP_2FA_TTL_SECONDS = 10 * 60
 
 
 def put_otp(key: str, value: dict) -> None:
-    """Guarda un OTP con TTL estándar (10 min)."""
     otp_store.set(key, value, ttl_seconds=OTP_TTL_SECONDS)
 
 
 def put_tfa_token(key: str, value: dict) -> None:
-    """Guarda un temp_token de 2FA con TTL estándar (5 min)."""
     tfa_store.set(key, value, ttl_seconds=TFA_TTL_SECONDS)
 
 
 def put_webauthn_challenge(key: str, value: dict) -> None:
-    """Guarda un challenge WebAuthn con TTL estándar (5 min)."""
     webauthn_store.set(key, value, ttl_seconds=WEBAUTHN_TTL_SECONDS)
 
 
 def put_setup_2fa(key: str, value: dict) -> None:
-    """Guarda un setup de 2FA en progreso con TTL estándar (10 min)."""
     setup_store.set(key, value, ttl_seconds=SETUP_2FA_TTL_SECONDS)
 
 
