@@ -654,103 +654,37 @@ async def enable_biometric(
     }
 
 
-@router.post("/biometric/login", response_model=TokenResponse)
+@router.post("/biometric/login")
 @limiter.limit("10/minute")
 async def login_with_biometric(
     request: Request,
     body: BiometricLoginRequest,
 ):
-    """Inicia sesión usando una credencial biométrica persistente (sobrevive a logout)."""
-    raw_token = (body.biometric_token or "").strip()
-    if not raw_token:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Credencial biométrica faltante",
-        )
-
-    client_info = get_client_info(request)
-    token_hash = _hash_biometric_token(raw_token)
-    supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
-
-    cred_res = (
-        supabase_admin.table("biometric_credentials")
-        .select("id, user_id, device_name")
-        .eq("token_hash", token_hash)
-        .eq("is_active", True)
-        .execute()
-    )
-
-    if not cred_res.data:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Credencial biométrica inválida o revocada. Actívala nuevamente en Configuración.",
-        )
-
-    cred = cred_res.data[0]
-    cred_id = cred["id"]
-    user_id = cred["user_id"]
-
-    profile_res = (
-        supabase_admin.table("profiles")
-        .select("*")
-        .eq("id", user_id)
-        .execute()
-    )
-    if not profile_res.data:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Usuario no encontrado",
-        )
-
-    profile = profile_res.data[0]
-    email = (profile.get("email") or "").strip().lower()
-    role = profile.get("role", "user")
-    two_factor_enabled = bool(profile.get("two_factor_enabled", False))
-
+    ...
     # Rotar credencial biométrica en cada login exitoso
     next_raw_token = secrets.token_urlsafe(48)
     next_hash = _hash_biometric_token(next_raw_token)
     now_iso = utcnow().isoformat()
 
-    supabase_admin.table("biometric_credentials").update(
-        {
-            "token_hash": next_hash,
-            "device_name": client_info["device_name"],
-            "last_used_at": now_iso,
-        }
-    ).eq("id", cred_id).execute()
-
-    access_token, refresh_token = issue_tokens(user_id, email, role)
-
-    await create_user_session(request, user_id, email, access_token, reason="biometric_login")
-    store_refresh_token(
-        user_id=user_id,
-        raw_token=refresh_token,
-        session_token=access_token,
-        device_name=client_info["device_name"],
-        ip_address=client_info["ip_address"],
-        user_agent=client_info["user_agent"],
+    updated_cred = (
+        supabase_admin.table("biometric_credentials")
+        .update(
+            {
+                "token_hash": next_hash,
+                "device_name": client_info["device_name"],
+                "last_used_at": now_iso,
+            }
+        )
+        .eq("id", cred_id)
+        .eq("is_active", True)
+        .execute()
     )
-
-    await log_login_history(
-        user_id=user_id,
-        email=email,
-        login_type="biometric",
-        ip_address=client_info["ip_address"],
-        user_agent=client_info["user_agent"],
-        device_info=client_info,
-        status="success",
-    )
-    await log_activity(
-        user_id=user_id,
-        action="login",
-        details={"login_type": "biometric", "device": client_info["device_name"]},
-        ip_address=client_info["ip_address"],
-        user_agent=client_info["user_agent"],
-    )
-
-    print(f"🖐️ [BIOMETRIC-LOGIN] OK para {email}")
-
+    if not updated_cred.data:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Credencial biométrica inválida o revocada. Actívala nuevamente en Configuración.",
+        )
+    ...
     payload = TokenResponse(
         access_token=access_token,
         refresh_token=refresh_token,
