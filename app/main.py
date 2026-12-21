@@ -2,9 +2,13 @@
 """
 Punto de entrada de la API.
 
-Versión: 3.4.0 (Hardening pre-Flutter)
+Versión: 3.6.1 (Alertas de login con metadatos de dispositivo y SendGrid)
 
-Cambios v3.4.0:
+Cambios v3.6.1:
+- ✅ Reenvío de cabeceras reales de dispositivo en auth.py y huellas sin GeoIP
+- ✅ Actualización de versión visible de la API
+
+Cambios v3.4.0 (Hardening pre-Flutter):
 - ✅ Migración de @app.on_event("startup") a lifespan (FastAPI moderno)
 - ✅ Formato de error estandarizado: {"error": {"code", "message", "details"}}
 - ✅ Logging estructurado en JSON
@@ -14,39 +18,41 @@ Cambios v3.4.0:
 - ✅ redirect_slashes=True para compatibilidad con rutas sin slash final
 """
 
+import json
+import logging
 import time
 import uuid
-import logging
-import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from fastapi.exceptions import RequestValidationError
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-# Rate Limiting (imports)
-from slowapi.errors import RateLimitExceeded
-from slowapi import _rate_limit_exceeded_handler
+from .database import get_supabase_admin
 
 # ✅ Importar limiter desde el archivo neutral
 from .extensions import limiter
-from .database import get_supabase_admin
 
 # ✅ IMPORTS DE ROUTERS
-from .routers import auth
-from .routers import expenses
-from .routers import profile
-from .routers import two_factor
-from .routers import sessions
-from .routers import webauthn
-from .routers import categories
-from .routers import budgets
-from .routers import quick_transactions
-from .routers import dashboard
+from .routers import (
+    auth,
+    budgets,
+    categories,
+    dashboard,
+    expenses,
+    profile,
+    quick_transactions,
+    sessions,
+    two_factor,
+    webauthn,
+)
 from .routers.goals import router as goals_router
+
 
 # ============================================
 # CONFIGURACIÓN DE LOGGING ESTRUCTURADO (JSON)
@@ -65,6 +71,7 @@ class JsonFormatter(logging.Formatter):
             log_record["exception"] = self.formatException(record.exc_info)
         return json.dumps(log_record)
 
+
 logger = logging.getLogger("wallet_api")
 logger.setLevel(logging.INFO)
 handler = logging.StreamHandler()
@@ -74,7 +81,8 @@ logger.addHandler(handler)
 # ============================================
 # CONFIGURACIÓN DE LA APLICACIÓN
 # ============================================
-API_VERSION = "3.4.0"
+API_VERSION = "3.6.1"
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -93,9 +101,16 @@ async def lifespan(app: FastAPI):
 
     # 2. Imprimir rutas registradas
     grouped_routes = {
-        "auth": [], "goals": [], "budgets": [], "transactions": [],
-        "sessions": [], "webauthn": [], "dashboard": [], "expenses": [],
-        "categories": [], "profile": [],
+        "auth": [],
+        "goals": [],
+        "budgets": [],
+        "transactions": [],
+        "sessions": [],
+        "webauthn": [],
+        "dashboard": [],
+        "expenses": [],
+        "categories": [],
+        "profile": [],
     }
     for route in app.routes:
         if not hasattr(route, "path"):
@@ -121,6 +136,7 @@ async def lifespan(app: FastAPI):
     # Al cerrar
     logger.info("Apagando aplicación...")
 
+
 app = FastAPI(
     title="Flutter Play API - Banca Universitaria",
     description="API para la aplicación de billetera personal. Versión " + API_VERSION,
@@ -130,7 +146,7 @@ app = FastAPI(
     docs_url="/docs",
     redoc_url="/redoc",
     openapi_url="/openapi.json",
-    redirect_slashes=True,  # ✅ CAMBIO: True para compatibilidad con rutas sin slash
+    redirect_slashes=True,
     lifespan=lifespan,
 )
 
@@ -138,11 +154,14 @@ app = FastAPI(
 # CORS
 # ============================================
 origins = [
-    "http://localhost:5173", "http://localhost:5174", "http://localhost:3000",
-    "http://127.0.0.1:5173", "http://127.0.0.1:8000", "http://localhost:4173",
+    "http://localhost:5173",
+    "http://localhost:5174",
+    "http://localhost:3000",
+    "http://127.0.0.1:5173",
+    "http://127.0.0.1:8000",
+    "http://localhost:4173",
     "https://flutter-play-web.onrender.com",
     "https://flutter-play-api.onrender.com",
-    # ✅ NUEVO: Para el emulador Android (10.0.2.2 apunta al host)
     "http://10.0.2.2:8000",
 ]
 
@@ -153,11 +172,17 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=[
-        "Content-Type", "Authorization", "X-Request-ID",
-        "X-Response-Time", "X-Total-Count", "X-Limit", "X-Offset"
+        "Content-Type",
+        "Authorization",
+        "X-Request-ID",
+        "X-Response-Time",
+        "X-Total-Count",
+        "X-Limit",
+        "X-Offset",
     ],
     max_age=3600,
 )
+
 
 # ============================================
 # MIDDLEWARE: REQUEST-ID Y LOGGING
@@ -170,28 +195,34 @@ async def add_request_id_and_logging(request: Request, call_next):
 
     try:
         response = await call_next(request)
-    except Exception as e:
+    except Exception:
         logger.exception(
             f"Error no controlado en {request.method} {request.url.path}",
-            extra={"request_id": request_id}
+            extra={"request_id": request_id},
         )
         return JSONResponse(
             status_code=500,
-            content={"error": {"code": "INTERNAL_SERVER_ERROR", "message": "Error inesperado en el servidor.", "details": {"request_id": request_id}}},
-            headers={"X-Request-ID": request_id}
+            content={
+                "error": {
+                    "code": "INTERNAL_SERVER_ERROR",
+                    "message": "Error inesperado en el servidor.",
+                    "details": {"request_id": request_id},
+                }
+            },
+            headers={"X-Request-ID": request_id},
         )
 
     process_time = time.time() - start_time
     response.headers["X-Request-ID"] = request_id
     response.headers["X-Process-Time"] = f"{process_time:.3f}s"
 
-    # No loguear los healthchecks para no llenar la consola
     if request.url.path not in ["/health", "/"]:
         logger.info(
             f"{request.method} {request.url.path} - {response.status_code} ({process_time:.3f}s)",
-            extra={"request_id": request_id}
+            extra={"request_id": request_id},
         )
     return response
+
 
 # ============================================
 # MANEJO GLOBAL DE ERRORES
@@ -200,24 +231,40 @@ async def add_request_id_and_logging(request: Request, call_next):
 async def http_exception_handler(request: Request, exc: StarletteHTTPException):
     req_id = getattr(request.state, "request_id", "")
 
-    # Si el error viene de nuestro helper `api_error()` en los routers
     if isinstance(exc.detail, dict) and "error" in exc.detail:
-        return JSONResponse(status_code=exc.status_code, content=exc.detail, headers={"X-Request-ID": req_id})
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=exc.detail,
+            headers={"X-Request-ID": req_id},
+        )
 
-    # Errores de FastAPI estándar (ej. 404 Not Found)
     return JSONResponse(
         status_code=exc.status_code,
-        content={"error": {"code": f"HTTP_{exc.status_code}", "message": str(exc.detail), "details": {}}},
-        headers={"X-Request-ID": req_id}
+        content={
+            "error": {
+                "code": f"HTTP_{exc.status_code}",
+                "message": str(exc.detail),
+                "details": {},
+            }
+        },
+        headers={"X-Request-ID": req_id},
     )
+
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-        content={"error": {"code": "VALIDATION_ERROR", "message": "Datos de entrada inválidos.", "details": exc.errors()}},
-        headers={"X-Request-ID": getattr(request.state, "request_id", "")}
+        content={
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": "Datos de entrada inválidos.",
+                "details": exc.errors(),
+            }
+        },
+        headers={"X-Request-ID": getattr(request.state, "request_id", "")},
     )
+
 
 # ============================================
 # RATE LIMITING (Configuración Global)
@@ -242,6 +289,7 @@ app.include_router(quick_transactions.router, prefix=API_PREFIX)
 app.include_router(dashboard.router, prefix=API_PREFIX)
 app.include_router(goals_router, prefix=API_PREFIX)
 
+
 # ============================================
 # ENDPOINTS DE STATUS
 # ============================================
@@ -257,8 +305,9 @@ async def root():
             "goals": f"{API_PREFIX}/goals",
             "dashboard": f"{API_PREFIX}/dashboard",
             "docs": "/docs",
-        }
+        },
     }
+
 
 @app.get("/health", tags=["Status"])
 async def health_check():
@@ -275,8 +324,9 @@ async def health_check():
         "status": "ok" if db_status == "ok" else "degraded",
         "timestamp": datetime.now(timezone.utc).isoformat() + "Z",
         "version": API_VERSION,
-        "database": db_status
+        "database": db_status,
     }
+
 
 @app.get("/version", tags=["Status"])
 async def get_version():
