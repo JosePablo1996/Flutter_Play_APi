@@ -2,6 +2,13 @@
 """
 Router de autenticación.
 
+Cambios v3.6.2:
+- ✅ Blindaje de historial de contraseñas en /change-password y /reset-password-with-otp:
+  registra de forma segura el hash previo/actual y el nuevo, y solo revoca sesiones
+  si Supabase Auth actualiza la contraseña correctamente.
+- ✅ Notificación/aviso de historial de seguridad en /register (evento de actividad
+  `password_history_initialized` + cabecera `X-Password-History-Notice` sin romper TokenResponse).
+
 Cambios v3.6.1:
 - ✅ Reenvío de cabeceras reales de dispositivo (`X-Device-Brand`, `X-Device-Model`,
   `X-OS-Name`, `X-OS-Version`, `X-App-Version`) desde `_schedule_login_alert`
@@ -44,7 +51,15 @@ import secrets
 from typing import Optional
 
 from dotenv import load_dotenv
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Request,
+    Response,
+    status,
+)
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import httpx
 from pydantic import BaseModel
@@ -109,6 +124,10 @@ SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY")
 SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY")
 
 PASSWORD_HISTORY_LIMIT = 5
+PASSWORD_HISTORY_NOTICE = (
+    "Tu contraseña quedó registrada en el historial de seguridad; "
+    "no podrás reutilizarla al cambiarla."
+)
 
 router = APIRouter(prefix="/auth", tags=["Autenticación"])
 security = HTTPBearer()
@@ -119,7 +138,7 @@ two_factor_tokens = tfa_store
 
 
 # ============================================
-# MODELOS Y HELPERS DE BIOMETRÍA / ALERTAS
+# MODELOS Y HELPERS DE BIOMETRÍA / ALERTAS / HISTORIAL
 # ============================================
 
 class BiometricLoginRequest(BaseModel):
@@ -128,6 +147,16 @@ class BiometricLoginRequest(BaseModel):
 
 def _hash_biometric_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+async def _safe_record_password_history(user_id: str, plain_password: str) -> None:
+    """Registra el hash de una contraseña en el historial sin romper el flujo si falla."""
+    if not user_id or not plain_password:
+        return
+    try:
+        await add_password_to_history(user_id, get_password_hash(plain_password))
+    except Exception as e:
+        print(f"⚠️ [PASSWORD_HISTORY] No se pudo guardar hash para {user_id}: {e}")
 
 
 def _revoke_user_biometric_credentials(supabase_admin, user_id: str) -> int:
@@ -235,7 +264,7 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
 
 @router.post("/register", response_model=TokenResponse)
 @limiter.limit("3/minute")  # ⬅️ RATE LIMIT: 3 registros por minuto por IP
-async def register(request: Request, user_data: UserRegister):
+async def register(request: Request, response: Response, user_data: UserRegister):
     normalized_email = user_data.email.strip().lower()
     print(f"📝 [REGISTER] {normalized_email}")
 
@@ -251,13 +280,13 @@ async def register(request: Request, user_data: UserRegister):
     }
 
     async with httpx.AsyncClient() as client:
-        response = await client.post(url, headers=headers, json=data)
+        signup_resp = await client.post(url, headers=headers, json=data)
 
-        if response.status_code not in (200, 201):
-            print(f"❌ [REGISTER] {response.text}")
+        if signup_resp.status_code not in (200, 201):
+            print(f"❌ [REGISTER] {signup_resp.text}")
             error_detail = "Error al registrar usuario"
             try:
-                if "user already registered" in str(response.json()).lower():
+                if "user already registered" in str(signup_resp.json()).lower():
                     error_detail = "El email ya está registrado"
             except Exception:
                 pass
@@ -266,7 +295,7 @@ async def register(request: Request, user_data: UserRegister):
                 detail=error_detail,
             )
 
-        result = response.json()
+        result = signup_resp.json()
         user_id = result.get("user", {}).get("id")
         email = (result.get("user", {}).get("email") or normalized_email).strip().lower()
         print(f"✅ [REGISTER] ID: {user_id}")
@@ -313,8 +342,21 @@ async def register(request: Request, user_data: UserRegister):
         ip_address=client_info["ip_address"],
         user_agent=client_info["user_agent"],
     )
-    await add_password_to_history(user_id, get_password_hash(user_data.password))
+    await _safe_record_password_history(user_id, user_data.password)
+    await log_activity(
+        user_id=user_id,
+        action="password_history_initialized",
+        details={
+            "notification": PASSWORD_HISTORY_NOTICE,
+            "history_limit": PASSWORD_HISTORY_LIMIT,
+        },
+        ip_address=client_info["ip_address"],
+        user_agent=client_info["user_agent"],
+    )
 
+    response.headers["X-Password-History-Notice"] = (
+        "Password recorded in security history; reuse blocked."
+    )
     print(f"✅ [REGISTER] Completo para {email}")
 
     return TokenResponse(
@@ -1262,56 +1304,57 @@ async def reset_password_with_otp(
     if await check_password_reused(user_id, new_password):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No puedes reutilizar una contraseña que hayas usado anteriormente",
+            detail=f"No puedes reutilizar una contraseña anterior (últimas {PASSWORD_HISTORY_LIMIT})",
         )
 
     supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
 
     try:
         supabase_admin.auth.admin.update_user_by_id(user_id, {"password": new_password})
-        await add_password_to_history(user_id, get_password_hash(new_password))
-
-        sessions_revoked = await revoke_all_user_sessions(
-            user_id,
-            except_token=None,
-            reason="password_reset",
-        )
-        refresh_revoked = revoke_all_user_refresh_tokens(user_id)
-        biometric_revoked = _revoke_user_biometric_credentials(supabase_admin, user_id)
-
-        await log_security_change(
-            user_id=user_id,
-            change_type="password_reset",
-            ip_address=client_info["ip_address"],
-            user_agent=client_info["user_agent"],
-            status="success",
-            details={
-                "sessions_revoked": sessions_revoked,
-                "refresh_revoked": refresh_revoked,
-                "biometric_revoked": biometric_revoked,
-            },
-        )
-        await log_activity(
-            user_id=user_id,
-            action="password_reset_completed",
-            details={
-                "sessions_revoked": sessions_revoked,
-                "refresh_revoked": refresh_revoked,
-                "biometric_revoked": biometric_revoked,
-            },
-            ip_address=client_info["ip_address"],
-            user_agent=client_info["user_agent"],
-        )
-
-        return {
-            "message": f"Contraseña actualizada. {sessions_revoked} sesiones cerradas.",
-            "requires_relogin": True,
-        }
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Error al actualizar la contraseña: {e}",
         )
+
+    await _safe_record_password_history(user_id, new_password)
+
+    sessions_revoked = await revoke_all_user_sessions(
+        user_id,
+        except_token=None,
+        reason="password_reset",
+    )
+    refresh_revoked = revoke_all_user_refresh_tokens(user_id)
+    biometric_revoked = _revoke_user_biometric_credentials(supabase_admin, user_id)
+
+    await log_security_change(
+        user_id=user_id,
+        change_type="password_reset",
+        ip_address=client_info["ip_address"],
+        user_agent=client_info["user_agent"],
+        status="success",
+        details={
+            "sessions_revoked": sessions_revoked,
+            "refresh_revoked": refresh_revoked,
+            "biometric_revoked": biometric_revoked,
+        },
+    )
+    await log_activity(
+        user_id=user_id,
+        action="password_reset_completed",
+        details={
+            "sessions_revoked": sessions_revoked,
+            "refresh_revoked": refresh_revoked,
+            "biometric_revoked": biometric_revoked,
+        },
+        ip_address=client_info["ip_address"],
+        user_agent=client_info["user_agent"],
+    )
+
+    return {
+        "message": f"Contraseña actualizada. {sessions_revoked} sesiones cerradas.",
+        "requires_relogin": True,
+    }
 
 
 # ============================================
@@ -1393,6 +1436,9 @@ async def change_password(
             detail=f"No puedes reutilizar una contraseña anterior (últimas {PASSWORD_HISTORY_LIMIT})",
         )
 
+    # Asegura que el password actual quede en el historial antes de rotar
+    await _safe_record_password_history(user_id, current_password)
+
     try:
         supabase_admin.auth.admin.update_user_by_id(user_id, {"password": new_password})
     except Exception as e:
@@ -1401,7 +1447,7 @@ async def change_password(
             detail=f"Error al actualizar la contraseña: {e}",
         )
 
-    await add_password_to_history(user_id, get_password_hash(new_password))
+    await _safe_record_password_history(user_id, new_password)
 
     sessions_revoked = await revoke_all_user_sessions(
         user_id,
