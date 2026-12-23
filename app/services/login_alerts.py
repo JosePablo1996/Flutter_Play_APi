@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import hashlib
 from html import escape
 import os
+import re
 from typing import Any
 
 from dotenv import load_dotenv
@@ -13,6 +14,54 @@ load_dotenv()
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
 SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+BRAND_LOGO_BASE_URL = os.getenv("BRAND_LOGO_BASE_URL", "").strip().rstrip("/")
+
+_BRAND_ALIASES: dict[str, str] = {
+    "xiaomi": "Xiaomi",
+    "redmi": "Xiaomi",
+    "poco": "POCO",
+    "samsung": "Samsung",
+    "lg": "LG",
+    "motorola": "Motorola",
+    "moto": "Motorola",
+    "apple": "Apple",
+    "huawei": "Huawei",
+    "honor": "Honor",
+    "google": "Google",
+    "oneplus": "OnePlus",
+    "oppo": "OPPO",
+    "vivo": "Vivo",
+    "realme": "Realme",
+    "sony": "Sony",
+    "nokia": "Nokia",
+    "asus": "ASUS",
+    "lenovo": "Lenovo",
+    "hp": "HP",
+    "dell": "Dell",
+    "microsoft": "Microsoft",
+}
+
+_MODEL_ALIASES: dict[str, tuple[str, str]] = {
+    "2412dpc0ag": ("POCO", "POCO X7 Pro"),
+    "2412dpc0ai": ("POCO", "POCO X7 Pro"),
+    "2311drk48g": ("POCO", "POCO X6 Pro 5G"),
+    "23122pcd1g": ("POCO", "POCO X6 Pro 5G"),
+    "23073rpbfg": ("Xiaomi", "Redmi Pad SE"),
+    "23073rpbfi": ("Xiaomi", "Redmi Pad SE"),
+    "sm-a356e": ("Samsung", "Galaxy A35"),
+    "sm-a356b": ("Samsung", "Galaxy A35"),
+}
+
+_BRAND_EMAIL_STYLES: dict[str, tuple[str, str, str]] = {
+    "poco": ("#FFD400", "#111827", "poco.png"),
+    "xiaomi": ("#FF6900", "#FFFFFF", "xiaomi.png"),
+    "samsung": ("#1428A0", "#FFFFFF", "samsung.png"),
+    "motorola": ("#5C92FA", "#FFFFFF", "motorola.png"),
+    "lg": ("#A50034", "#FFFFFF", "lg.png"),
+    "nokia": ("#124191", "#FFFFFF", "nokia.png"),
+    "google": ("#4285F4", "#FFFFFF", "google.png"),
+    "apple": ("#111827", "#FFFFFF", "apple.png"),
+}
 
 
 def _get_supabase_admin():
@@ -26,6 +75,50 @@ def _clean_optional(value: str | None) -> str:
     if not cleaned or cleaned.lower() in ("unknown", "null", "none", "other"):
         return ""
     return cleaned
+
+
+def _normalize_brand_and_model(
+    *,
+    device_brand: str | None,
+    device_model: str | None,
+    fallback_label: str,
+    user_agent: str,
+) -> tuple[str, str]:
+    raw_brand = _clean_optional(device_brand)
+    raw_model = _clean_optional(device_model)
+    fallback = _clean_optional(fallback_label)
+    ua_lower = (user_agent or "").lower()
+
+    model_key = raw_model.lower()
+    if model_key in _MODEL_ALIASES:
+        return _MODEL_ALIASES[model_key]
+
+    model = raw_model
+    if not model and fallback and fallback.lower() != "dispositivo":
+        model = fallback
+
+    brand_key = raw_brand.lower()
+    brand = _BRAND_ALIASES.get(brand_key, raw_brand)
+
+    model_lower = model.lower()
+    if "poco" in model_lower:
+        brand = "POCO"
+    elif "redmi" in model_lower or "xiaomi" in model_lower:
+        brand = "Xiaomi"
+    elif not brand:
+        for token, canonical in _BRAND_ALIASES.items():
+            if re.search(rf"\b{re.escape(token)}\b", model_lower) or re.search(
+                rf"\b{re.escape(token)}\b", ua_lower
+            ):
+                brand = canonical
+                break
+
+    if not model:
+        model = (user_agent or "Dispositivo desconocido").strip()[:80]
+    if not brand:
+        brand = "No especificada"
+
+    return brand, model
 
 
 def _resolve_identity(
@@ -67,13 +160,7 @@ def _resolve_identity(
     return resolved_name, resolved_email
 
 
-def _build_device_label(
-    *,
-    device_brand: str | None,
-    device_model: str | None,
-    fallback_label: str,
-    user_agent: str,
-) -> str:
+def _build_device_label(*, device_brand: str, device_model: str) -> str:
     brand = _clean_optional(device_brand)
     model = _clean_optional(device_model)
 
@@ -81,18 +168,24 @@ def _build_device_label(
         if model.lower().startswith(brand.lower()):
             return model
         return f"{brand} {model}"
-    if model:
-        return model
-    fallback = _clean_optional(fallback_label)
-    if fallback and fallback.lower() != "dispositivo":
-        return fallback
-    return (user_agent or "Dispositivo desconocido").strip()[:80]
+    return model or brand or "Dispositivo desconocido"
+
+
+def _format_system_label(os_name: str | None, os_version: str | None) -> str:
+    name = _clean_optional(os_name)
+    version = _clean_optional(os_version)
+
+    if version and name and version.lower().startswith(name.lower()):
+        return version
+    if name and version:
+        return f"{name} {version}"
+    return version or name
 
 
 def _build_device_hash(
     *,
-    device_brand: str | None,
-    device_model: str | None,
+    device_brand: str,
+    device_model: str,
     os_name: str | None,
     user_agent: str,
 ) -> tuple[str, bool]:
@@ -101,7 +194,7 @@ def _build_device_hash(
     os_val = _clean_optional(os_name).lower()
     ua_val = _clean_optional(user_agent).lower()
 
-    has_reliable_fingerprint = bool(brand or model or os_val)
+    has_reliable_fingerprint = bool(model or os_val)
     basis = "|".join([brand, model, os_val, ua_val])
     return hashlib.sha256(basis.encode("utf-8")).hexdigest(), has_reliable_fingerprint
 
@@ -117,12 +210,43 @@ def _format_auth_method(auth_method: str) -> str:
     return labels.get((auth_method or "").strip().lower(), auth_method or "Desconocido")
 
 
+def _build_brand_badge_html(device_brand: str) -> str:
+    key = device_brand.strip().lower()
+    style = _BRAND_EMAIL_STYLES.get(key)
+    safe_brand = escape(device_brand)
+
+    logo_img = ""
+    if BRAND_LOGO_BASE_URL and style:
+        logo_url = f"{BRAND_LOGO_BASE_URL}/{style[2]}"
+        logo_img = (
+            f'<img src="{escape(logo_url)}" alt="{safe_brand}" '
+            f'height="16" style="vertical-align:middle;margin-right:6px;border-radius:3px;" />'
+        )
+
+    if style:
+        bg, fg, _ = style
+        return (
+            f'<span style="display:inline-flex;align-items:center;background:{bg};color:{fg};'
+            f'padding:2px 8px;border-radius:999px;font-size:12px;font-weight:700;">'
+            f"{logo_img}{safe_brand}</span>"
+        )
+
+    return (
+        f'<span style="display:inline-flex;align-items:center;background:#E5E7EB;color:#111827;'
+        f'padding:2px 8px;border-radius:999px;font-size:12px;font-weight:700;">'
+        f"{logo_img}{safe_brand}</span>"
+    )
+
+
 def _send_alert_email_sendgrid_sync(
     *,
     to_email: str,
     user_name: str,
     auth_method: str,
+    device_brand: str,
+    device_model: str,
     device_label: str,
+    os_name: str | None,
     os_version: str | None,
     app_version: str | None,
     ip_address: str,
@@ -146,9 +270,12 @@ def _send_alert_email_sendgrid_sync(
     safe_name = escape(user_name)
     safe_email = escape(to_email)
     safe_method = escape(_format_auth_method(auth_method))
+    brand_badge = _build_brand_badge_html(device_brand)
+    safe_model = escape(device_model)
     safe_device = escape(device_label)
     safe_ip = escape(ip_address)
     safe_occurred_at = escape(occurred_at)
+    system_label = _format_system_label(os_name, os_version)
 
     status_text = (
         "Nuevo dispositivo detectado"
@@ -157,8 +284,8 @@ def _send_alert_email_sendgrid_sync(
     )
 
     extra_rows = ""
-    if _clean_optional(os_version):
-        extra_rows += f"<li><strong>Sistema:</strong> {escape(os_version.strip())}</li>"
+    if system_label:
+        extra_rows += f"<li><strong>Sistema:</strong> {escape(system_label)}</li>"
     if _clean_optional(app_version):
         extra_rows += f"<li><strong>App:</strong> {escape(app_version.strip())}</li>"
 
@@ -172,6 +299,8 @@ def _send_alert_email_sendgrid_sync(
         <p style="margin: 0 0 8px;"><strong>Motivo:</strong> {status_text}</p>
         <ul style="margin: 0; padding-left: 18px;">
           <li><strong>Método:</strong> {safe_method}</li>
+          <li><strong>Marca:</strong> {brand_badge}</li>
+          <li><strong>Modelo:</strong> {safe_model}</li>
           <li><strong>Dispositivo:</strong> {safe_device}</li>
           {extra_rows}
           <li><strong>Dirección IP:</strong> {safe_ip}</li>
@@ -239,15 +368,19 @@ def record_login_and_maybe_alert_sync(
             user_email=user_email,
             user_name=user_name,
         )
-        resolved_device_label = _build_device_label(
+        normalized_brand, normalized_model = _normalize_brand_and_model(
             device_brand=device_brand,
             device_model=device_model,
             fallback_label=device_label,
             user_agent=user_agent,
         )
+        resolved_device_label = _build_device_label(
+            device_brand=normalized_brand,
+            device_model=normalized_model,
+        )
         device_hash, has_reliable_fingerprint = _build_device_hash(
-            device_brand=device_brand,
-            device_model=device_model,
+            device_brand=normalized_brand,
+            device_model=normalized_model,
             os_name=os_name,
             user_agent=user_agent,
         )
@@ -270,7 +403,10 @@ def record_login_and_maybe_alert_sync(
             settings_row = settings_res.data[0] if settings_res.data else None
             if settings_row:
                 email_alerts_enabled = bool(settings_row.get("email_alerts_enabled", True))
-                if "alert_on_every_login" in settings_row and settings_row.get("alert_on_every_login") is not None:
+                if (
+                    "alert_on_every_login" in settings_row
+                    and settings_row.get("alert_on_every_login") is not None
+                ):
                     alert_on_every_login = bool(settings_row.get("alert_on_every_login"))
         except Exception as e:
             print(f"⚠️ [LOGIN_ALERTS] Error leyendo user_settings: {e}")
@@ -295,7 +431,7 @@ def record_login_and_maybe_alert_sync(
             is_new_device or alert_on_every_login
         )
 
-        # 3. Registrar acceso en public.login_history incluyendo email (NOT NULL)
+        # 3. Registrar acceso en public.login_history sin ubicación desconocida
         inserted_id = None
         if not resolved_email:
             print(
@@ -314,7 +450,7 @@ def record_login_and_maybe_alert_sync(
                             "device_hash": device_hash,
                             "ip_address": ip_address,
                             "user_agent": user_agent,
-                            "location_label": location_label,
+                            "location_label": None,
                             "is_new_device": is_new_device,
                             "alert_sent": False,
                             "created_at": now.isoformat(),
@@ -333,7 +469,10 @@ def record_login_and_maybe_alert_sync(
                 to_email=resolved_email,
                 user_name=resolved_name,
                 auth_method=auth_method,
+                device_brand=normalized_brand,
+                device_model=normalized_model,
                 device_label=resolved_device_label,
+                os_name=os_name,
                 os_version=os_version,
                 app_version=app_version,
                 ip_address=ip_address,
