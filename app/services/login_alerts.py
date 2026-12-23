@@ -1,6 +1,7 @@
-# app/services/login_alerts.py
+# backend/app/services/login_alerts.py
 from datetime import datetime, timezone
 import hashlib
+from html import escape
 import os
 from typing import Any
 
@@ -46,7 +47,12 @@ def _resolve_identity(
 
     if not resolved_name:
         if resolved_email:
-            local_part = resolved_email.split("@")[0].replace(".", " ").replace("_", " ").strip()
+            local_part = (
+                resolved_email.split("@")[0]
+                .replace(".", " ")
+                .replace("_", " ")
+                .strip()
+            )
             resolved_name = local_part.title() if local_part else resolved_email
         else:
             resolved_name = "Usuario"
@@ -70,7 +76,11 @@ def _build_device_label(
         return f"{brand} {model}"
     if model:
         return model
-    if fallback_label and fallback_label.strip().lower() not in ("", "unknown", "dispositivo"):
+    if fallback_label and fallback_label.strip().lower() not in (
+        "",
+        "unknown",
+        "dispositivo",
+    ):
         return fallback_label.strip()
     return (user_agent or "Dispositivo desconocido").strip()[:80]
 
@@ -82,12 +92,14 @@ def _build_device_hash(
     os_name: str | None,
     user_agent: str,
 ) -> str:
-    basis = "|".join([
-        (device_brand or "").strip().lower(),
-        (device_model or "").strip().lower(),
-        (os_name or "").strip().lower(),
-        (user_agent or "").strip().lower(),
-    ])
+    basis = "|".join(
+        [
+            (device_brand or "").strip().lower(),
+            (device_model or "").strip().lower(),
+            (os_name or "").strip().lower(),
+            (user_agent or "").strip().lower(),
+        ]
+    )
     return hashlib.sha256(basis.encode("utf-8")).hexdigest()
 
 
@@ -127,7 +139,13 @@ def _send_alert_email_sendgrid_sync(
         print("⚠️ [LOGIN_ALERTS] SENDGRID_API_KEY o SENDGRID_FROM_EMAIL no configurados")
         return False
 
-    method_label = _format_auth_method(auth_method)
+    safe_name = escape(user_name)
+    safe_email = escape(to_email)
+    safe_method = escape(_format_auth_method(auth_method))
+    safe_device = escape(device_label)
+    safe_ip = escape(ip_address)
+    safe_occurred_at = escape(occurred_at)
+
     status_text = (
         "Nuevo dispositivo detectado"
         if is_new_device
@@ -136,24 +154,24 @@ def _send_alert_email_sendgrid_sync(
 
     extra_rows = ""
     if os_version:
-        extra_rows += f"<li><strong>Sistema:</strong> {os_version}</li>"
+        extra_rows += f"<li><strong>Sistema:</strong> {escape(os_version)}</li>"
     if app_version:
-        extra_rows += f"<li><strong>App:</strong> {app_version}</li>"
+        extra_rows += f"<li><strong>App:</strong> {escape(app_version)}</li>"
 
     html_body = f"""
     <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #111827; max-width: 560px; margin: 0 auto;">
       <h2 style="margin-bottom: 8px;">Alerta de seguridad — Flutter Play</h2>
       <p style="margin-top: 0; color: #374151;">
-        Hola <strong>{user_name}</strong> ({to_email}), se registró un inicio de sesión en tu cuenta.
+        Hola <strong>{safe_name}</strong> ({safe_email}), se registró un inicio de sesión en tu cuenta.
       </p>
       <div style="background: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 10px; padding: 14px; margin: 16px 0;">
         <p style="margin: 0 0 8px;"><strong>Motivo:</strong> {status_text}</p>
         <ul style="margin: 0; padding-left: 18px;">
-          <li><strong>Método:</strong> {method_label}</li>
-          <li><strong>Dispositivo:</strong> {device_label}</li>
+          <li><strong>Método:</strong> {safe_method}</li>
+          <li><strong>Dispositivo:</strong> {safe_device}</li>
           {extra_rows}
-          <li><strong>Dirección IP:</strong> {ip_address}</li>
-          <li><strong>Fecha (UTC):</strong> {occurred_at}</li>
+          <li><strong>Dirección IP:</strong> {safe_ip}</li>
+          <li><strong>Fecha (UTC):</strong> {safe_occurred_at}</li>
         </ul>
       </div>
       <p style="font-size: 13px; color: #4B5563;">
@@ -231,59 +249,72 @@ def record_login_and_maybe_alert_sync(
         )
 
         # 1. Leer preferencia de alertas del usuario (por defecto activa si no hay fila)
-        settings_res = (
-            supabase_admin.table("user_settings")
-            .select("email_alerts_enabled, alert_on_every_login")
-            .eq("user_id", user_id)
-            .limit(1)
-            .execute()
-        )
-        settings_row = settings_res.data[0] if settings_res.data else None
-        email_alerts_enabled = (
-            bool(settings_row.get("email_alerts_enabled", True))
-            if settings_row
-            else True
-        )
-        alert_on_every_login = (
-            bool(settings_row.get("alert_on_every_login", False))
-            if settings_row
-            else False
-        )
+        email_alerts_enabled = True
+        alert_on_every_login = False
+        try:
+            settings_res = (
+                supabase_admin.table("user_settings")
+                .select("email_alerts_enabled, alert_on_every_login")
+                .eq("user_id", user_id)
+                .limit(1)
+                .execute()
+            )
+            settings_row = settings_res.data[0] if settings_res.data else None
+            if settings_row:
+                email_alerts_enabled = bool(settings_row.get("email_alerts_enabled", True))
+                alert_on_every_login = bool(settings_row.get("alert_on_every_login", False))
+        except Exception as e:
+            print(f"⚠️ [LOGIN_ALERTS] Error leyendo user_settings: {e}")
 
         # 2. Detectar si el dispositivo/huella ya había entrado antes
-        seen_res = (
-            supabase_admin.table("login_history")
-            .select("id")
-            .eq("user_id", user_id)
-            .eq("device_hash", device_hash)
-            .limit(1)
-            .execute()
-        )
-        is_new_device = not bool(seen_res.data)
+        is_new_device = True
+        try:
+            seen_res = (
+                supabase_admin.table("login_history")
+                .select("id")
+                .eq("user_id", user_id)
+                .eq("device_hash", device_hash)
+                .limit(1)
+                .execute()
+            )
+            is_new_device = not bool(seen_res.data)
+        except Exception as e:
+            print(f"⚠️ [LOGIN_ALERTS] Error consultando device_hash en login_history: {e}")
+
         should_send_alert = email_alerts_enabled and (
             is_new_device or alert_on_every_login
         )
 
-        # 3. Registrar acceso en public.login_history (sin geolocalización externa)
-        insert_res = (
-            supabase_admin.table("login_history")
-            .insert(
-                {
-                    "user_id": user_id,
-                    "auth_method": auth_method,
-                    "device_label": resolved_device_label,
-                    "device_hash": device_hash,
-                    "ip_address": ip_address,
-                    "user_agent": user_agent,
-                    "location_label": None,
-                    "is_new_device": is_new_device,
-                    "alert_sent": False,
-                    "created_at": now.isoformat(),
-                }
+        # 3. Registrar acceso en public.login_history incluyendo email (NOT NULL)
+        inserted_id = None
+        if not resolved_email:
+            print(
+                f"⚠️ [LOGIN_ALERTS] Sin email para user_id={user_id}; se omite insert en login_history"
             )
-            .execute()
-        )
-        inserted_id = insert_res.data[0]["id"] if insert_res.data else None
+        else:
+            try:
+                insert_res = (
+                    supabase_admin.table("login_history")
+                    .insert(
+                        {
+                            "user_id": user_id,
+                            "email": resolved_email,
+                            "auth_method": auth_method,
+                            "device_label": resolved_device_label,
+                            "device_hash": device_hash,
+                            "ip_address": ip_address,
+                            "user_agent": user_agent,
+                            "location_label": location_label,
+                            "is_new_device": is_new_device,
+                            "alert_sent": False,
+                            "created_at": now.isoformat(),
+                        }
+                    )
+                    .execute()
+                )
+                inserted_id = insert_res.data[0]["id"] if insert_res.data else None
+            except Exception as e:
+                print(f"⚠️ [LOGIN_ALERTS] Error insertando en login_history: {e}")
 
         # 4. Enviar alerta por SendGrid y actualizar alert_sent según resultado real
         email_sent = False
@@ -301,9 +332,12 @@ def record_login_and_maybe_alert_sync(
             )
 
             if inserted_id and email_sent:
-                supabase_admin.table("login_history").update(
-                    {"alert_sent": True}
-                ).eq("id", inserted_id).execute()
+                try:
+                    supabase_admin.table("login_history").update(
+                        {"alert_sent": True}
+                    ).eq("id", inserted_id).execute()
+                except Exception as e:
+                    print(f"⚠️ [LOGIN_ALERTS] Error actualizando alert_sent: {e}")
 
         return {
             "is_new_device": is_new_device,

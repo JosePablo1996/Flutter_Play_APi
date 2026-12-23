@@ -2,11 +2,15 @@
 """
 Punto de entrada de la API.
 
-Versión: 3.6.1 (Alertas de login con metadatos de dispositivo y SendGrid)
+Versión: 3.6.3 (Alertas de login con email en historial, OTP endurecido y metadatos de dispositivo)
+
+Cambios v3.6.3:
+- ✅ Actualización de versión de la API y limpieza del título (sin referencia universitaria)
+- ✅ Exposición de cabecera X-Password-History-Notice en CORS
+- ✅ Formato ISO-8601 UTC limpio sin doble sufijo (+00:00Z) en logs y /health
 
 Cambios v3.6.1:
 - ✅ Reenvío de cabeceras reales de dispositivo en auth.py y huellas sin GeoIP
-- ✅ Actualización de versión visible de la API
 
 Cambios v3.4.0 (Hardening pre-Flutter):
 - ✅ Migración de @app.on_event("startup") a lifespan (FastAPI moderno)
@@ -18,12 +22,12 @@ Cambios v3.4.0 (Hardening pre-Flutter):
 - ✅ redirect_slashes=True para compatibilidad con rutas sin slash final
 """
 
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import json
 import logging
 import time
 import uuid
-from contextlib import asynccontextmanager
-from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -34,11 +38,7 @@ from slowapi.errors import RateLimitExceeded
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .database import get_supabase_admin
-
-# ✅ Importar limiter desde el archivo neutral
 from .extensions import limiter
-
-# ✅ IMPORTS DE ROUTERS
 from .routers import (
     auth,
     budgets,
@@ -58,48 +58,48 @@ from .routers.goals import router as goals_router
 # CONFIGURACIÓN DE LOGGING ESTRUCTURADO (JSON)
 # ============================================
 class JsonFormatter(logging.Formatter):
-    def format(self, record):
+    def format(self, record: logging.LogRecord) -> str:
         log_record = {
-            "timestamp": datetime.now(timezone.utc).isoformat() + "Z",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "level": record.levelname,
             "logger": record.name,
             "message": record.getMessage(),
         }
-        if hasattr(record, "request_id"):
-            log_record["request_id"] = record.request_id
+        request_id = getattr(record, "request_id", None)
+        if request_id:
+            log_record["request_id"] = request_id
         if record.exc_info:
             log_record["exception"] = self.formatException(record.exc_info)
-        return json.dumps(log_record)
+        return json.dumps(log_record, ensure_ascii=False)
 
 
 logger = logging.getLogger("wallet_api")
 logger.setLevel(logging.INFO)
-handler = logging.StreamHandler()
-handler.setFormatter(JsonFormatter())
-logger.addHandler(handler)
+if not logger.handlers:
+    handler = logging.StreamHandler()
+    handler.setFormatter(JsonFormatter())
+    logger.addHandler(handler)
+logger.propagate = False
 
 # ============================================
 # CONFIGURACIÓN DE LA APLICACIÓN
 # ============================================
-API_VERSION = "3.6.1"
+API_VERSION = "3.6.3"
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Al iniciar
     print("\n" + "=" * 60)
-    print("🚀 INICIANDO APLICACIÓN v" + API_VERSION)
+    print(f"🚀 INICIANDO APLICACIÓN v{API_VERSION}")
     print("=" * 60)
 
-    # 1. Validar conexión a Supabase
     try:
         supabase = get_supabase_admin()
         supabase.table("profiles").select("id").limit(1).execute()
-        logger.info("✅ Conexión a Supabase verificada correctamente.")
+        logger.info("Conexión a Supabase verificada correctamente.")
     except Exception as e:
-        logger.error(f"⚠️ Error conectando a Supabase: {e}")
+        logger.error(f"Error conectando a Supabase: {e}")
 
-    # 2. Imprimir rutas registradas
     grouped_routes = {
         "auth": [],
         "goals": [],
@@ -113,10 +113,10 @@ async def lifespan(app: FastAPI):
         "profile": [],
     }
     for route in app.routes:
-        if not hasattr(route, "path"):
+        path = getattr(route, "path", None)
+        if not path:
             continue
-        path = route.path
-        for key in grouped_routes.keys():
+        for key in grouped_routes:
             if f"/{key}" in path:
                 grouped_routes[key].append(path)
                 break
@@ -133,13 +133,12 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    # Al cerrar
     logger.info("Apagando aplicación...")
 
 
 app = FastAPI(
-    title="Flutter Play API - Banca Universitaria",
-    description="API para la aplicación de billetera personal. Versión " + API_VERSION,
+    title="Flutter Play API",
+    description=f"API para la aplicación de billetera personal. Versión {API_VERSION}",
     version=API_VERSION,
     contact={"name": "Soporte Flutter Play", "email": "soporte@flutterplay.com"},
     license_info={"name": "MIT"},
@@ -175,10 +174,11 @@ app.add_middleware(
         "Content-Type",
         "Authorization",
         "X-Request-ID",
-        "X-Response-Time",
+        "X-Process-Time",
         "X-Total-Count",
         "X-Limit",
         "X-Offset",
+        "X-Password-History-Notice",
     ],
     max_age=3600,
 )
@@ -189,9 +189,9 @@ app.add_middleware(
 # ============================================
 @app.middleware("http")
 async def add_request_id_and_logging(request: Request, call_next):
-    request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
+    request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
     request.state.request_id = request_id
-    start_time = time.time()
+    start_time = time.perf_counter()
 
     try:
         response = await call_next(request)
@@ -201,7 +201,7 @@ async def add_request_id_and_logging(request: Request, call_next):
             extra={"request_id": request_id},
         )
         return JSONResponse(
-            status_code=500,
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={
                 "error": {
                     "code": "INTERNAL_SERVER_ERROR",
@@ -212,11 +212,11 @@ async def add_request_id_and_logging(request: Request, call_next):
             headers={"X-Request-ID": request_id},
         )
 
-    process_time = time.time() - start_time
+    process_time = time.perf_counter() - start_time
     response.headers["X-Request-ID"] = request_id
     response.headers["X-Process-Time"] = f"{process_time:.3f}s"
 
-    if request.url.path not in ["/health", "/"]:
+    if request.url.path not in {"/health", "/"}:
         logger.info(
             f"{request.method} {request.url.path} - {response.status_code} ({process_time:.3f}s)",
             extra={"request_id": request_id},
@@ -317,12 +317,12 @@ async def health_check():
         supabase = get_supabase_admin()
         supabase.table("profiles").select("id").limit(1).execute()
     except Exception as e:
-        db_status = f"error: {str(e)}"
+        db_status = f"error: {e}"
         logger.error(f"Healthcheck falló: {e}")
 
     return {
         "status": "ok" if db_status == "ok" else "degraded",
-        "timestamp": datetime.now(timezone.utc).isoformat() + "Z",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "version": API_VERSION,
         "database": db_status,
     }

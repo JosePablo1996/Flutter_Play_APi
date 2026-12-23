@@ -2,45 +2,10 @@
 """
 Router de autenticación.
 
-Cambios v3.6.2:
-- ✅ Blindaje de historial de contraseñas en /change-password y /reset-password-with-otp:
-  registra de forma segura el hash previo/actual y el nuevo, y solo revoca sesiones
-  si Supabase Auth actualiza la contraseña correctamente.
-- ✅ Notificación/aviso de historial de seguridad en /register (evento de actividad
-  `password_history_initialized` + cabecera `X-Password-History-Notice` sin romper TokenResponse).
-
-Cambios v3.6.1:
-- ✅ Reenvío de cabeceras reales de dispositivo (`X-Device-Brand`, `X-Device-Model`,
-  `X-OS-Name`, `X-OS-Version`, `X-App-Version`) desde `_schedule_login_alert`
-  hacia `record_login_and_maybe_alert_sync`, conservando IP y sin GeoIP externa.
-
-Cambios v3.6.0:
-- ✅ Integración de alertas de login en segundo plano (BackgroundTasks) vía
-  `app/services/login_alerts.py` en /login, /login-with-otp y /biometric/login,
-  respetando `user_settings.email_alerts_enabled` y `login_history.device_hash`.
-
-Cambios v3.5.0:
-- ✅ Soporte permanente de huella digital mediante tabla `biometric_credentials`:
-  - POST /auth/biometric/enable
-  - POST /auth/biometric/login
-  - POST /auth/biometric/disable
-- ✅ /logout revoca la sesión actual y refresh tokens, pero preserva la credencial biométrica
-- ✅ Cambio y reseteo de contraseña revocan credenciales biométricas por seguridad
-
-Cambios v3.4.3:
-- ✅ /login-otp-request y /login-with-otp normalizan email (.strip().lower())
-- ✅ /login-with-otp emite sesión directa sin exigir 2FA (método alternativo)
-
-Cambios v3.4.2:
-- ✅ /me consulta profiles con supabase_admin y devuelve two_factor_enabled en UserResponse
-
-Cambios v3.4.1 (Fix full_name en registro/login):
-- ✅ /register usa upsert(..., on_conflict="id") en profiles para evitar que triggers de Supabase dejen full_name con el prefijo del email
-- ✅ /login lee user_metadata.full_name antes de usar email.split("@")[0] como fallback
-
-Cambios v3.4.0 (Hardening pre-Flutter):
-- ✅ Rate Limiting (slowapi) aplicado en endpoints críticos
-- ✅ Importación corregida: limiter desde extensions.py (evita import circular)
+Cambios v3.6.3:
+- ✅ Conserva exportaciones requeridas por otros routers (get_current_user, two_factor_tokens, otp_storage).
+- ✅ Normalización consistente de email y manejo seguro de errores en /login-otp-request y /login-with-otp.
+- ✅ Limpieza de cabecera Authorization y respuestas explícitas en /logout y /refresh.
 """
 
 from datetime import timedelta
@@ -63,7 +28,7 @@ from fastapi import (
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import httpx
 from pydantic import BaseModel
-from supabase import create_client
+from supabase import Client, create_client
 
 from ..auth import (
     ACCESS_TOKEN_EXPIRE_MINUTES,
@@ -78,8 +43,6 @@ from ..auth import (
     store_refresh_token,
     verify_refresh_token,
 )
-
-# ✅ IMPORTANTE: Importar el limiter desde extensions.py (archivo neutral)
 from ..extensions import limiter
 from ..models import (
     ChangePasswordRequest,
@@ -90,8 +53,6 @@ from ..models import (
     UserRegister,
     UserResponse,
 )
-
-# ✅ Script #2.1 bloque 2: helpers centralizados
 from ..services.activity_logger import (
     log_activity,
     log_login_history,
@@ -103,8 +64,6 @@ from ..services.session_manager import (
     create_user_session,
     get_client_info,
 )
-
-# ✅ Script #4 bloque 1: almacenes con Redis + fallback memoria
 from ..services.temp_store import (
     otp_store,
     put_otp,
@@ -119,9 +78,9 @@ from ..utils.session_utils import (
 
 load_dotenv()
 
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY")
-SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY")
+SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").strip()
+SUPABASE_ANON_KEY = (os.getenv("SUPABASE_ANON_KEY") or "").strip()
+SUPABASE_SERVICE_KEY = (os.getenv("SUPABASE_SERVICE_KEY") or "").strip()
 
 PASSWORD_HISTORY_LIMIT = 5
 PASSWORD_HISTORY_NOTICE = (
@@ -132,9 +91,27 @@ PASSWORD_HISTORY_NOTICE = (
 router = APIRouter(prefix="/auth", tags=["Autenticación"])
 security = HTTPBearer()
 
-# ✅ Aliases para compatibilidad con el resto del código
+# Aliases exportados para compatibilidad con otros routers (ej. two_factor.py)
 otp_storage = otp_store
 two_factor_tokens = tfa_store
+
+
+def _get_supabase_admin() -> Client:
+    if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Configuración de Supabase incompleta en el servidor",
+        )
+    return create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+
+
+def _get_supabase_anon() -> Client:
+    if not SUPABASE_URL or not SUPABASE_ANON_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Configuración pública de Supabase incompleta en el servidor",
+        )
+    return create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
 
 
 # ============================================
@@ -159,7 +136,7 @@ async def _safe_record_password_history(user_id: str, plain_password: str) -> No
         print(f"⚠️ [PASSWORD_HISTORY] No se pudo guardar hash para {user_id}: {e}")
 
 
-def _revoke_user_biometric_credentials(supabase_admin, user_id: str) -> int:
+def _revoke_user_biometric_credentials(supabase_admin: Client, user_id: str) -> int:
     now_iso = utcnow().isoformat()
     existing = (
         supabase_admin.table("biometric_credentials")
@@ -246,7 +223,7 @@ def _schedule_login_alert(
 # ============================================
 
 def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    """Dependencia local. La app en producción usa auth_utils.get_current_user."""
+    """Dependencia local de autenticación JWT."""
     token = credentials.credentials
     payload = decode_access_token(token)
     if payload is None:
@@ -263,27 +240,30 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
 # ============================================
 
 @router.post("/register", response_model=TokenResponse)
-@limiter.limit("3/minute")  # ⬅️ RATE LIMIT: 3 registros por minuto por IP
+@limiter.limit("3/minute")
 async def register(request: Request, response: Response, user_data: UserRegister):
     normalized_email = user_data.email.strip().lower()
-    print(f"📝 [REGISTER] {normalized_email}")
+    if not SUPABASE_URL or not SUPABASE_ANON_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Configuración de Supabase incompleta en el servidor",
+        )
 
     url = f"{SUPABASE_URL}/auth/v1/signup"
     headers = {
         "apikey": SUPABASE_ANON_KEY,
         "Content-Type": "application/json",
     }
-    data = {
+    payload = {
         "email": normalized_email,
         "password": user_data.password,
         "data": {"full_name": user_data.full_name},
     }
 
-    async with httpx.AsyncClient() as client:
-        signup_resp = await client.post(url, headers=headers, json=data)
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        signup_resp = await client.post(url, headers=headers, json=payload)
 
         if signup_resp.status_code not in (200, 201):
-            print(f"❌ [REGISTER] {signup_resp.text}")
             error_detail = "Error al registrar usuario"
             try:
                 if "user already registered" in str(signup_resp.json()).lower():
@@ -298,10 +278,16 @@ async def register(request: Request, response: Response, user_data: UserRegister
         result = signup_resp.json()
         user_id = result.get("user", {}).get("id")
         email = (result.get("user", {}).get("email") or normalized_email).strip().lower()
-        print(f"✅ [REGISTER] ID: {user_id}")
+
+    if not user_id:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="No se pudo obtener el ID del usuario registrado",
+        )
 
     try:
-        supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+        supabase_admin = _get_supabase_admin()
+        now_iso = utcnow().isoformat()
         supabase_admin.table("profiles").upsert(
             {
                 "id": user_id,
@@ -312,12 +298,11 @@ async def register(request: Request, response: Response, user_data: UserRegister
                 "role": "user",
                 "two_factor_enabled": False,
                 "two_factor_secret": None,
-                "created_at": utcnow().isoformat(),
-                "updated_at": utcnow().isoformat(),
+                "created_at": now_iso,
+                "updated_at": now_iso,
             },
             on_conflict="id",
         ).execute()
-        print(f"✅ [REGISTER] Perfil creado/actualizado con full_name='{user_data.full_name}'")
     except Exception as e:
         print(f"⚠️ [REGISTER] Error perfil: {e}")
 
@@ -357,7 +342,6 @@ async def register(request: Request, response: Response, user_data: UserRegister
     response.headers["X-Password-History-Notice"] = (
         "Password recorded in security history; reuse blocked."
     )
-    print(f"✅ [REGISTER] Completo para {email}")
 
     return TokenResponse(
         access_token=access_token,
@@ -381,25 +365,29 @@ async def register(request: Request, response: Response, user_data: UserRegister
 # ============================================
 
 @router.post("/login", response_model=TokenResponse)
-@limiter.limit("5/minute")  # ⬅️ RATE LIMIT: 5 intentos por minuto por IP
+@limiter.limit("5/minute")
 async def login(
     request: Request,
     background_tasks: BackgroundTasks,
     user_data: UserLogin,
 ):
     normalized_email = user_data.email.strip().lower()
-    print(f"🔐 [LOGIN] {normalized_email}")
-    client_info = get_client_info(request)
+    if not SUPABASE_URL or not SUPABASE_ANON_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Configuración de Supabase incompleta en el servidor",
+        )
 
+    client_info = get_client_info(request)
     url = f"{SUPABASE_URL}/auth/v1/token?grant_type=password"
     headers = {
         "apikey": SUPABASE_ANON_KEY,
         "Content-Type": "application/json",
     }
-    data = {"email": normalized_email, "password": user_data.password}
+    payload = {"email": normalized_email, "password": user_data.password}
 
-    async with httpx.AsyncClient() as client:
-        response = await client.post(url, headers=headers, json=data)
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        response = await client.post(url, headers=headers, json=payload)
 
         if response.status_code != 200:
             await log_login_history(
@@ -420,24 +408,30 @@ async def login(
         user_id = result.get("user", {}).get("id")
         email = (result.get("user", {}).get("email") or normalized_email).strip().lower()
         user_meta = result.get("user", {}).get("user_metadata") or {}
-        print(f"✅ [LOGIN] Auth OK: {user_id}")
+
+    if not user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="No se pudo obtener el usuario autenticado",
+        )
 
     profile = {}
     try:
-        supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+        supabase_admin = _get_supabase_admin()
         profile_res = supabase_admin.table("profiles").select("*").eq("id", user_id).execute()
         if profile_res.data:
             profile = profile_res.data[0]
         else:
             fallback_name = user_meta.get("full_name") or email.split("@")[0]
+            now_iso = utcnow().isoformat()
             new_profile = {
                 "id": user_id,
                 "email": email,
                 "full_name": fallback_name,
                 "role": "user",
                 "two_factor_enabled": False,
-                "created_at": utcnow().isoformat(),
-                "updated_at": utcnow().isoformat(),
+                "created_at": now_iso,
+                "updated_at": now_iso,
             }
             supabase_admin.table("profiles").insert(new_profile).execute()
             profile = new_profile
@@ -448,12 +442,10 @@ async def login(
     two_factor_enabled = bool(profile.get("two_factor_enabled", False))
     full_name = profile.get("full_name") or user_meta.get("full_name") or email.split("@")[0]
 
-    # 2FA
     if two_factor_enabled:
         secret = profile.get("two_factor_secret")
         if secret:
             temp_token = secrets.token_urlsafe(32)
-
             put_tfa_token(
                 temp_token,
                 {
@@ -464,7 +456,6 @@ async def login(
                     "attempts": 0,
                 },
             )
-
             await log_login_history(
                 user_id=user_id,
                 email=email,
@@ -490,7 +481,6 @@ async def login(
                 ),
             )
 
-    # Login sin 2FA → emitir par de tokens
     access_token, refresh_token = issue_tokens(user_id, email, user_role)
 
     await create_user_session(request, user_id, email, access_token, reason="new_login")
@@ -533,8 +523,6 @@ async def login(
         user_agent=client_info["user_agent"],
     )
 
-    print(f"✅ [LOGIN] Completo para {email}")
-
     return TokenResponse(
         access_token=access_token,
         refresh_token=refresh_token,
@@ -561,10 +549,10 @@ async def login(
 # ============================================
 
 @router.post("/login-otp-request")
-@limiter.limit("3/minute")  # ⬅️ RATE LIMIT: 3 peticiones OTP por minuto
+@limiter.limit("3/minute")
 async def login_otp_request(request: Request, email: str):
     normalized_email = email.strip().lower()
-    supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+    supabase_admin = _get_supabase_admin()
     client_info = get_client_info(request)
 
     user = (
@@ -626,7 +614,7 @@ async def login_otp_request(request: Request, email: str):
 
 
 @router.post("/login-with-otp", response_model=TokenResponse)
-@limiter.limit("5/minute")  # ⬅️ RATE LIMIT: 5 intentos OTP por minuto
+@limiter.limit("5/minute")
 async def login_with_otp(
     request: Request,
     background_tasks: BackgroundTasks,
@@ -672,7 +660,7 @@ async def login_with_otp(
     user_id = otp_data["user_id"]
     otp_storage.pop(storage_key, None)
 
-    supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+    supabase_admin = _get_supabase_admin()
     profile_res = supabase_admin.table("profiles").select("*").eq("id", user_id).execute()
     profile = profile_res.data[0] if profile_res.data else {}
 
@@ -681,7 +669,6 @@ async def login_with_otp(
     user_email = (profile.get("email") or normalized_email).strip().lower()
     full_name = profile.get("full_name") or user_email.split("@")[0]
 
-    # Método alternativo OTP: emitir par de tokens directamente sin pedir 2FA
     access_token, refresh_token = issue_tokens(user_id, user_email, user_role)
 
     await create_user_session(request, user_id, user_email, access_token, reason="new_login")
@@ -767,13 +754,7 @@ async def enable_biometric(
             detail="Token inválido",
         )
 
-    if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Configuración de Supabase incompleta en el servidor",
-        )
-
-    supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+    supabase_admin = _get_supabase_admin()
     raw_token = secrets.token_urlsafe(48)
     token_hash = _hash_biometric_token(raw_token)
     now_iso = utcnow().isoformat()
@@ -829,15 +810,9 @@ async def login_with_biometric(
             detail="Credencial biométrica faltante",
         )
 
-    if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Configuración de Supabase incompleta en el servidor",
-        )
-
     client_info = get_client_info(request)
     token_hash = _hash_biometric_token(raw_token)
-    supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+    supabase_admin = _get_supabase_admin()
 
     cred_res = (
         supabase_admin.table("biometric_credentials")
@@ -875,7 +850,6 @@ async def login_with_biometric(
     two_factor_enabled = bool(profile.get("two_factor_enabled", False))
     full_name = profile.get("full_name") or email.split("@")[0]
 
-    # Rotar credencial biométrica en cada login exitoso
     next_raw_token = secrets.token_urlsafe(48)
     next_hash = _hash_biometric_token(next_raw_token)
     now_iso = utcnow().isoformat()
@@ -941,8 +915,6 @@ async def login_with_biometric(
         user_agent=client_info["user_agent"],
     )
 
-    print(f"🖐️ [BIOMETRIC-LOGIN] OK para {email}")
-
     payload = TokenResponse(
         access_token=access_token,
         refresh_token=refresh_token,
@@ -984,13 +956,7 @@ async def disable_biometric(
             detail="Token inválido",
         )
 
-    if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Configuración de Supabase incompleta en el servidor",
-        )
-
-    supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+    supabase_admin = _get_supabase_admin()
     revoked = _revoke_user_biometric_credentials(supabase_admin, user_id)
 
     await log_security_change(
@@ -1017,14 +983,9 @@ async def disable_biometric(
 # ============================================
 
 @router.post("/refresh", response_model=RefreshResponse)
-@limiter.limit("10/minute")  # ⬅️ RATE LIMIT: 10 refresh por minuto
+@limiter.limit("10/minute")
 async def refresh_access_token(request: Request, body: RefreshTokenRequest):
-    """
-    Renueva el access token usando un refresh token válido.
-    Rotación: revoca el refresh viejo y emite uno nuevo.
-    """
-    print("🔄 [REFRESH] Solicitud de renovación")
-
+    """Renueva el access token usando un refresh token válido con rotación."""
     row = verify_refresh_token(body.refresh_token)
     if not row:
         raise HTTPException(
@@ -1033,9 +994,13 @@ async def refresh_access_token(request: Request, body: RefreshTokenRequest):
         )
 
     user_id = row["user_id"]
-
-    supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
-    profile_res = supabase_admin.table("profiles").select("email, role").eq("id", user_id).execute()
+    supabase_admin = _get_supabase_admin()
+    profile_res = (
+        supabase_admin.table("profiles")
+        .select("email, role")
+        .eq("id", user_id)
+        .execute()
+    )
 
     if not profile_res.data:
         raise HTTPException(
@@ -1044,7 +1009,7 @@ async def refresh_access_token(request: Request, body: RefreshTokenRequest):
         )
 
     profile = profile_res.data[0]
-    email = profile["email"]
+    email = (profile["email"] or "").strip().lower()
     role = profile.get("role", "user")
 
     revoke_refresh_token(body.refresh_token)
@@ -1060,8 +1025,6 @@ async def refresh_access_token(request: Request, body: RefreshTokenRequest):
         user_agent=client_info["user_agent"],
     )
 
-    print(f"✅ [REFRESH] Renovado para {email}")
-
     return RefreshResponse(
         access_token=new_access,
         token_type="bearer",
@@ -1075,24 +1038,9 @@ async def refresh_access_token(request: Request, body: RefreshTokenRequest):
 
 @router.get("/me", response_model=UserResponse)
 async def get_me(current_user: dict = Depends(get_current_user)):
-    print(f"👤 [ME] {current_user.get('email')}")
-
-    if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Error de conexión",
-        )
-
-    try:
-        supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
-    except Exception:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Error de conexión",
-        )
-
+    supabase_admin = _get_supabase_admin()
     user_id = current_user.get("sub")
-    email = current_user.get("email")
+    email = (current_user.get("email") or "").strip().lower() or None
 
     if not user_id:
         raise HTTPException(
@@ -1103,13 +1051,14 @@ async def get_me(current_user: dict = Depends(get_current_user)):
     response = supabase_admin.table("profiles").select("*").eq("id", user_id).execute()
 
     if not response.data:
+        now_iso = utcnow().isoformat()
         profile_data = {
             "id": user_id,
             "email": email,
             "role": "user",
             "two_factor_enabled": False,
-            "created_at": utcnow().isoformat(),
-            "updated_at": utcnow().isoformat(),
+            "created_at": now_iso,
+            "updated_at": now_iso,
         }
         try:
             supabase_admin.table("profiles").insert(profile_data).execute()
@@ -1175,10 +1124,10 @@ async def verify_2fa_token(temp_token: str):
 # ============================================
 
 @router.post("/request-otp")
-@limiter.limit("3/minute")  # ⬅️ RATE LIMIT: 3 OTPs de recuperación por minuto
+@limiter.limit("3/minute")
 async def request_otp(request: Request, email: str):
     normalized_email = email.strip().lower()
-    supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+    supabase_admin = _get_supabase_admin()
     client_info = get_client_info(request)
 
     user = (
@@ -1226,7 +1175,7 @@ async def request_otp(request: Request, email: str):
 
 
 @router.post("/verify-otp")
-@limiter.limit("5/minute")  # ⬅️ RATE LIMIT: 5 intentos de verificación
+@limiter.limit("5/minute")
 async def verify_otp(request: Request, email: str, otp_code: str):
     normalized_email = email.strip().lower()
     clean_otp = otp_code.strip()
@@ -1262,7 +1211,11 @@ async def verify_otp(request: Request, email: str, otp_code: str):
         )
 
     reset_token = create_access_token(
-        data={"sub": otp_data["user_id"], "email": normalized_email, "purpose": "password_reset"},
+        data={
+            "sub": otp_data["user_id"],
+            "email": normalized_email,
+            "purpose": "password_reset",
+        },
         expires_delta=timedelta(minutes=15),
     )
 
@@ -1307,7 +1260,7 @@ async def reset_password_with_otp(
             detail=f"No puedes reutilizar una contraseña anterior (últimas {PASSWORD_HISTORY_LIMIT})",
         )
 
-    supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+    supabase_admin = _get_supabase_admin()
 
     try:
         supabase_admin.auth.admin.update_user_by_id(user_id, {"password": new_password})
@@ -1358,12 +1311,12 @@ async def reset_password_with_otp(
 
 
 # ============================================
-# FORGOT PASSWORD (Supabase)
+# FORGOT PASSWORD / RESET PASSWORD (Supabase)
 # ============================================
 
 @router.post("/forgot-password")
 async def forgot_password(request: Request, email: str):
-    supabase = create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
+    supabase = _get_supabase_anon()
     try:
         supabase.auth.reset_password_for_email(email.strip().lower())
     except Exception:
@@ -1373,7 +1326,7 @@ async def forgot_password(request: Request, email: str):
 
 @router.post("/reset-password")
 async def reset_password(request: Request, token: str, new_password: str):
-    supabase = create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
+    supabase = _get_supabase_anon()
     try:
         supabase.auth.update_user(password=new_password, access_token=token)
         return {"message": "Contraseña actualizada"}
@@ -1394,8 +1347,8 @@ async def change_password(
     body: ChangePasswordRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
-    supabase = create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
+    supabase_admin = _get_supabase_admin()
+    supabase = _get_supabase_anon()
     user_id = current_user.get("sub")
     email = current_user.get("email")
     client_info = get_client_info(request)
@@ -1436,7 +1389,6 @@ async def change_password(
             detail=f"No puedes reutilizar una contraseña anterior (últimas {PASSWORD_HISTORY_LIMIT})",
         )
 
-    # Asegura que el password actual quede en el historial antes de rotar
     await _safe_record_password_history(user_id, current_password)
 
     try:
@@ -1503,9 +1455,10 @@ async def logout(request: Request, current_user: dict = Depends(get_current_user
 
     try:
         auth_header = request.headers.get("authorization", "")
-        if auth_header.startswith("Bearer "):
-            current_token = auth_header.replace("Bearer ", "")
-            await revoke_session_by_token(current_token, reason="logout")
+        if auth_header.lower().startswith("bearer "):
+            current_token = auth_header[7:].strip()
+            if current_token:
+                await revoke_session_by_token(current_token, reason="logout")
     except Exception as e:
         print(f"⚠️ [LOGOUT] Error sesión: {e}")
 
