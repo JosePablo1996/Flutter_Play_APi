@@ -21,16 +21,123 @@ Uso:
     await log_security_change(user_id=..., change_type="2fa_enable", ...)
 
 Autor: Equipo Flutter Play
-Versión: 1.0.1
+Versión: 1.0.2
 """
 
 from datetime import datetime
 import os
+import re
 from typing import Optional
 
 from ..database import get_supabase_admin
 from ..services.email_service import EmailService
 from ..utils.datetime_utils import utcnow
+
+BRAND_LOGO_BASE_URL = os.getenv("BRAND_LOGO_BASE_URL", "").strip().rstrip("/")
+
+_BRAND_ALIASES: dict[str, str] = {
+    "xiaomi": "Xiaomi",
+    "redmi": "Xiaomi",
+    "poco": "POCO",
+    "samsung": "Samsung",
+    "lg": "LG",
+    "motorola": "Motorola",
+    "moto": "Motorola",
+    "apple": "Apple",
+    "huawei": "Huawei",
+    "honor": "Honor",
+    "google": "Google",
+    "oneplus": "OnePlus",
+    "oppo": "OPPO",
+    "vivo": "Vivo",
+    "realme": "Realme",
+    "sony": "Sony",
+    "nokia": "Nokia",
+    "lenovo": "Lenovo",
+}
+
+_MODEL_ALIASES: dict[str, tuple[str, str]] = {
+    "2412dpc0ag": ("POCO", "POCO X7 Pro"),
+    "2412dpc0ai": ("POCO", "POCO X7 Pro"),
+    "2311drk48g": ("POCO", "POCO X6 Pro 5G"),
+    "23122pcd1g": ("POCO", "POCO X6 Pro 5G"),
+    "23073rpbfg": ("Xiaomi", "Redmi Pad SE"),
+    "23073rpbfi": ("Xiaomi", "Redmi Pad SE"),
+    "sm-a356e": ("Samsung", "Galaxy A35"),
+    "sm-a356b": ("Samsung", "Galaxy A35"),
+}
+
+_BRAND_LOGO_FILES: dict[str, str] = {
+    "poco": "poco.png",
+    "xiaomi": "xiaomi.png",
+    "samsung": "samsung.png",
+    "motorola": "motorola.png",
+    "lg": "lg.png",
+    "nokia": "nokia.png",
+    "google": "google.png",
+    "apple": "apple.png",
+}
+
+
+def _clean_optional(value: Optional[str]) -> str:
+    cleaned = (value or "").strip()
+    if not cleaned or cleaned.lower() in (
+        "unknown",
+        "null",
+        "none",
+        "other",
+        "n/a",
+        "ubicación desconocida",
+        "ubicacion desconocida",
+        "desconocida",
+    ):
+        return ""
+    return cleaned
+
+
+def _resolve_brand_model_and_logo(
+    *,
+    details: Optional[dict] = None,
+    user_agent: Optional[str] = None,
+) -> tuple[str, str, Optional[str]]:
+    data = details or {}
+    raw_brand = _clean_optional(str(data.get("device_brand") or data.get("brand") or ""))
+    raw_model = _clean_optional(
+        str(data.get("device_model") or data.get("model") or data.get("device_name") or "")
+    )
+    ua_lower = (user_agent or "").lower()
+
+    model_key = raw_model.lower()
+    if model_key in _MODEL_ALIASES:
+        brand, model = _MODEL_ALIASES[model_key]
+    else:
+        brand = _BRAND_ALIASES.get(raw_brand.lower(), raw_brand)
+        model = raw_model
+
+        model_lower = model.lower()
+        if "poco" in model_lower:
+            brand = "POCO"
+        elif "redmi" in model_lower or "xiaomi" in model_lower:
+            brand = "Xiaomi"
+        elif not brand:
+            for token, canonical in _BRAND_ALIASES.items():
+                if re.search(rf"\b{re.escape(token)}\b", model_lower) or re.search(
+                    rf"\b{re.escape(token)}\b", ua_lower
+                ):
+                    brand = canonical
+                    break
+
+    brand_resolved = brand or "No especificada"
+    model_resolved = model or "No especificado"
+
+    logo_file = _BRAND_LOGO_FILES.get(brand_resolved.lower())
+    logo_url = (
+        f"{BRAND_LOGO_BASE_URL}/{logo_file}"
+        if (BRAND_LOGO_BASE_URL and logo_file)
+        else None
+    )
+
+    return brand_resolved, model_resolved, logo_url
 
 
 # ============================================
@@ -51,13 +158,14 @@ async def log_activity(
     """
     try:
         supabase_admin = get_supabase_admin()
+        clean_location = _clean_optional(location) or None
         result = supabase_admin.table("activity_log").insert({
             "user_id": user_id,
             "action": action,
             "details": details or {},
             "ip_address": ip_address,
             "user_agent": user_agent,
-            "location": location or "Ubicación desconocida",
+            "location": clean_location,
             "status": status,
             "created_at": utcnow().isoformat(),
         }).execute()
@@ -89,6 +197,7 @@ async def log_login_history(
     """
     try:
         supabase_admin = get_supabase_admin()
+        clean_location = _clean_optional(location) or None
 
         row = {
             "user_id": user_id,
@@ -96,7 +205,7 @@ async def log_login_history(
             "login_type": login_type,
             "ip_address": ip_address,
             "user_agent": user_agent,
-            "location": location or "Ubicación desconocida",
+            "location": clean_location,
             "status": status,
             "created_at": utcnow().isoformat(),
         }
@@ -142,6 +251,7 @@ async def log_security_change(
     """
     try:
         supabase_admin = get_supabase_admin()
+        clean_location = _clean_optional(location) or None
 
         result = supabase_admin.table("security_changes").insert({
             "user_id": user_id,
@@ -150,7 +260,7 @@ async def log_security_change(
             "new_value": new_value,
             "ip_address": ip_address,
             "user_agent": user_agent,
-            "location": location or "Ubicación desconocida",
+            "location": clean_location,
             "status": status,
             "created_at": utcnow().isoformat(),
         }).execute()
@@ -173,14 +283,24 @@ async def log_security_change(
                     display_name = profile_row.get("full_name") or user_id[:8]
 
                     if user_email:
+                        brand, model, brand_logo_url = _resolve_brand_model_and_logo(
+                            details=details,
+                            user_agent=user_agent,
+                        )
                         alert_details = {
                             "change_type": change_type,
+                            "device_brand": brand,
+                            "device_model": model,
+                            "brand_logo_url": brand_logo_url,
                             "ip_address": ip_address or "Desconocida",
-                            "location": location or "Ubicación desconocida",
                             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "app_name": "Flutter Play",
+                            "copyright_year": 2026,
                         }
                         if details:
-                            alert_details.update(details)
+                            for k, v in details.items():
+                                if k != "location":
+                                    alert_details[k] = v
 
                         alert_type = (
                             "password_change"
