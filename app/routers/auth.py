@@ -2,6 +2,11 @@
 """
 Router de autenticación.
 
+Cambios v3.6.4:
+- ✅ Soporte opcional de X-Login-Reason: biometric en /refresh (sin alertar en renovaciones silenciosas).
+- ✅ Conserva alerta biométrica explícita en /biometric/login (auth_method="biometric").
+- ✅ Reenvía metadatos de dispositivo (marca, modelo, SO, versión de app y ubicación) a login_alerts.
+
 Cambios v3.6.3:
 - ✅ Conserva exportaciones requeridas por otros routers (get_current_user, two_factor_tokens, otp_storage).
 - ✅ Normalización consistente de email y manejo seguro de errores en /login-otp-request y /login-with-otp.
@@ -158,7 +163,7 @@ def _revoke_user_biometric_credentials(supabase_admin: Client, user_id: str) -> 
 
 def _clean_header(request: Request, header_name: str) -> Optional[str]:
     raw = (request.headers.get(header_name) or "").strip()
-    if not raw or raw.lower() == "unknown":
+    if not raw or raw.lower() in ("unknown", "null", "none", "other"):
         return None
     return raw
 
@@ -999,7 +1004,11 @@ async def disable_biometric(
 
 @router.post("/refresh", response_model=RefreshResponse)
 @limiter.limit("10/minute")
-async def refresh_access_token(request: Request, body: RefreshTokenRequest):
+async def refresh_access_token(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    body: RefreshTokenRequest,
+):
     """Renueva el access token usando un refresh token válido con rotación."""
     row = verify_refresh_token(body.refresh_token)
     if not row:
@@ -1012,7 +1021,7 @@ async def refresh_access_token(request: Request, body: RefreshTokenRequest):
     supabase_admin = _get_supabase_admin()
     profile_res = (
         supabase_admin.table("profiles")
-        .select("email, role")
+        .select("email, full_name, role")
         .eq("id", user_id)
         .execute()
     )
@@ -1026,6 +1035,7 @@ async def refresh_access_token(request: Request, body: RefreshTokenRequest):
     profile = profile_res.data[0]
     email = (profile["email"] or "").strip().lower()
     role = profile.get("role", "user")
+    full_name = profile.get("full_name") or (email.split("@")[0] if email else "usuario")
 
     revoke_refresh_token(body.refresh_token)
     new_access, new_refresh = issue_tokens(user_id, email, role)
@@ -1039,6 +1049,21 @@ async def refresh_access_token(request: Request, body: RefreshTokenRequest):
         ip_address=client_info["ip_address"],
         user_agent=client_info["user_agent"],
     )
+
+    login_reason = (request.headers.get("x-login-reason") or "").strip().lower()
+    if login_reason == "biometric":
+        try:
+            _schedule_login_alert(
+                background_tasks,
+                request,
+                client_info,
+                user_id=user_id,
+                user_email=email,
+                user_name=full_name,
+                auth_method="biometric",
+            )
+        except Exception as e:
+            print(f"⚠️ [REFRESH-BIOMETRIC] Alerta dispositivo: {e}")
 
     return RefreshResponse(
         access_token=new_access,
