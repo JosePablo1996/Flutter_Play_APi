@@ -13,9 +13,8 @@ FROM_EMAIL = (os.getenv("SENDGRID_FROM_EMAIL") or "noreply@flutterplay.app").str
 FROM_NAME = (
     os.getenv("SENDGRID_FROM_NAME")
     or os.getenv("ALERT_FROM_NAME")
-    or "Flutter Play"
+    or "Flutter Play Support"
 ).strip()
-BRAND_LOGO_BASE_URL = os.getenv("BRAND_LOGO_BASE_URL", "").strip().rstrip("/")
 SECURITY_URL = (
     os.getenv("SECURITY_PAGE_URL") or "https://flutterplay.app/security"
 ).strip()
@@ -23,16 +22,16 @@ SESSIONS_URL = (
     os.getenv("SECURITY_SESSIONS_URL") or "https://flutterplay.app/security/sessions"
 ).strip()
 
-_BRAND_STYLES: dict[str, tuple[str, str, str]] = {
-    "poco": ("#FFD400", "#111827", "poco.png"),
-    "xiaomi": ("#FF6900", "#FFFFFF", "xiaomi.png"),
-    "redmi": ("#FF6900", "#FFFFFF", "xiaomi.png"),
-    "samsung": ("#1428A0", "#FFFFFF", "samsung.png"),
-    "motorola": ("#5C92FA", "#FFFFFF", "motorola.png"),
-    "lg": ("#A50034", "#FFFFFF", "lg.png"),
-    "nokia": ("#124191", "#FFFFFF", "nokia.png"),
-    "google": ("#4285F4", "#FFFFFF", "google.png"),
-    "apple": ("#111827", "#FFFFFF", "apple.png"),
+_BRAND_STYLES: dict[str, tuple[str, str]] = {
+    "poco": ("#FFD400", "#111827"),
+    "xiaomi": ("#FF6900", "#FFFFFF"),
+    "redmi": ("#FF6900", "#FFFFFF"),
+    "samsung": ("#1428A0", "#FFFFFF"),
+    "motorola": ("#5C92FA", "#FFFFFF"),
+    "lg": ("#A50034", "#FFFFFF"),
+    "nokia": ("#124191", "#FFFFFF"),
+    "google": ("#4285F4", "#FFFFFF"),
+    "apple": ("#111827", "#FFFFFF"),
 }
 
 
@@ -50,31 +49,21 @@ def _send_mail_sync(message: Mail) -> Optional[int]:
     return response.status_code
 
 
-def _build_brand_html(brand: Optional[str]) -> str:
+def _build_brand_pill(brand: Optional[str]) -> str:
     clean = (brand or "").strip()
     if not clean or clean.lower() in ("unknown", "null", "none", "n/a"):
         return escape(clean or "No especificada")
 
     style = _BRAND_STYLES.get(clean.lower())
     safe_brand = escape(clean)
-
-    img_tag = ""
-    if BRAND_LOGO_BASE_URL and style:
-        url = f"{BRAND_LOGO_BASE_URL}/{style[2]}"
-        img_tag = (
-            f'<img src="{escape(url)}" alt="{safe_brand}" height="16" '
-            f'style="vertical-align:middle;margin-right:6px;border-radius:3px;" />'
-        )
-
     if style:
-        bg, fg, _ = style
+        bg, fg = style
         return (
-            f'<span style="display:inline-flex;align-items:center;background:{bg};'
-            f'color:{fg};padding:2px 8px;border-radius:999px;font-size:11px;'
-            f'font-weight:700;">{img_tag}{safe_brand}</span>'
+            f'<span style="display:inline-block;background:{bg};color:{fg};'
+            f'padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;">'
+            f"{safe_brand}</span>"
         )
-
-    return f"{img_tag}{safe_brand}"
+    return safe_brand
 
 
 class EmailService:
@@ -182,9 +171,7 @@ class EmailService:
                         Hemos recibido una solicitud para restablecer tu contrasena.
                         Utiliza el siguiente codigo para completar el proceso:
                     </p>
-                    <div class="otp-code">
-                        {safe_otp}
-                    </div>
+                    <div class="otp-code">{safe_otp}</div>
                     <p class="message">
                         Este codigo es valido por <strong>10 minutos</strong>.
                     </p>
@@ -202,22 +189,12 @@ class EmailService:
         </html>
         """
 
-        plain_text_content = f"""
-        Flutter Play - Recuperacion de Contrasena
-
-        Hola {name or 'usuario'},
-
-        Has solicitado restablecer tu contrasena.
-        Tu codigo de verificacion es: {otp_code}
-
-        Este codigo es valido por 10 minutos.
-
-        Si no solicitaste este cambio, ignora este correo.
-
-        ---
-        Flutter Play
-        (c) 2026 All rights reserved
-        """
+        plain_text_content = (
+            f"Flutter Play - Recuperacion de Contrasena\n\n"
+            f"Hola {name or 'usuario'},\n\n"
+            f"Tu codigo de verificacion es: {otp_code}\n\n"
+            f"Flutter Play - (c) 2026 All rights reserved"
+        )
 
         try:
             message = Mail(
@@ -298,22 +275,12 @@ class EmailService:
                     letter-spacing: 5px;
                     color: white;
                     font-family: monospace;
-                    box-shadow: 0 0 20px rgba(0,230,118,0.4);
                 }}
                 .message {{
                     color: #ffffff;
                     font-size: 16px;
                     line-height: 1.6;
                     margin: 20px 0;
-                }}
-                .info {{
-                    background-color: rgba(0,230,118,0.1);
-                    border-left: 4px solid #00E676;
-                    padding: 12px;
-                    margin-top: 20px;
-                    font-size: 12px;
-                    color: rgba(255,255,255,0.7);
-                    border-radius: 8px;
                 }}
                 .footer {{
                     background-color: #0A0A0A;
@@ -336,19 +303,12 @@ class EmailService:
                 <div class="content">
                     <p class="message">
                         Hola {safe_name},<br><br>
-                        Has solicitado <strong>iniciar sesion en Flutter Play</strong>.
-                        Utiliza el siguiente codigo para acceder a tu cuenta:
+                        Tu codigo de acceso para <strong>Flutter Play</strong> es:
                     </p>
-                    <div class="otp-code">
-                        {safe_otp}
-                    </div>
+                    <div class="otp-code">{safe_otp}</div>
                     <p class="message">
                         Este codigo es valido por <strong>10 minutos</strong> y es de un solo uso.
                     </p>
-                    <div class="info">
-                        Si no solicitaste este acceso, ignora este correo.
-                        Tu cuenta permanece segura.
-                    </div>
                 </div>
                 <div class="footer">
                     <p>Flutter Play</p>
@@ -359,22 +319,12 @@ class EmailService:
         </html>
         """
 
-        plain_text_content = f"""
-        Flutter Play - Codigo de Acceso
-
-        Hola {name or 'usuario'},
-
-        Has solicitado iniciar sesion en Flutter Play.
-        Tu codigo de verificacion es: {otp_code}
-
-        Este codigo es valido por 10 minutos y es de un solo uso.
-
-        Si no solicitaste este acceso, ignora este correo.
-
-        ---
-        Flutter Play
-        (c) 2026 All rights reserved
-        """
+        plain_text_content = (
+            f"Flutter Play - Codigo de Acceso\n\n"
+            f"Hola {name or 'usuario'},\n\n"
+            f"Tu codigo de verificacion es: {otp_code}\n\n"
+            f"Flutter Play - (c) 2026 All rights reserved"
+        )
 
         try:
             message = Mail(
@@ -402,7 +352,7 @@ class EmailService:
         details: dict,
         name: Optional[str] = None,
     ) -> bool:
-        """Send security alert email."""
+        """Send security alert email without brand PNGs or Device field."""
         clean_email = (to_email or "").strip().lower()
         if not clean_email:
             print("Error sending security alert email: empty recipient")
@@ -468,10 +418,15 @@ class EmailService:
         )
 
         safe_details = dict(details or {})
-        safe_details.pop("location", None)
-        safe_details.pop("brand_logo_url", None)
-        safe_details.pop("app_name", None)
-        safe_details.pop("copyright_year", None)
+        for ignored_key in (
+            "location",
+            "device",
+            "device_name",
+            "brand_logo_url",
+            "app_name",
+            "copyright_year",
+        ):
+            safe_details.pop(ignored_key, None)
 
         brand_val = safe_details.pop("device_brand", None)
         model_val = safe_details.pop("device_model", None)
@@ -480,7 +435,7 @@ class EmailService:
         if brand_val:
             rows_html += (
                 f"<tr><td style='padding: 5px 0;'><strong>Brand:</strong></td>"
-                f"<td style='padding: 5px 0; text-align: right;'>{_build_brand_html(str(brand_val))}</td></tr>"
+                f"<td style='padding: 5px 0; text-align: right;'>{_build_brand_pill(str(brand_val))}</td></tr>"
             )
         if model_val:
             rows_html += (
@@ -508,18 +463,14 @@ class EmailService:
             )
 
         safe_name = escape(name or "usuario")
-        plain_lines = [
-            f"- {k.replace('_', ' ').title()}: {v}"
-            for k, v in (
-                [("Brand", brand_val)] if brand_val else []
-            )
-            + ([("Model", model_val)] if model_val else [])
-            + [
-                (k, v)
-                for k, v in safe_details.items()
-                if v is not None and str(v).strip() != ""
-            ]
-        ]
+        plain_lines = []
+        if brand_val:
+            plain_lines.append(f"- Brand: {brand_val}")
+        if model_val:
+            plain_lines.append(f"- Model: {model_val}")
+        for k, v in safe_details.items():
+            if v is not None and str(v).strip() != "":
+                plain_lines.append(f"- {k.replace('_', ' ').title()}: {v}")
 
         html_content = f"""
         <!DOCTYPE html>
@@ -636,24 +587,15 @@ class EmailService:
         </html>
         """
 
-        plain_text_content = f"""
-        Flutter Play - Security Alert
-
-        {config['title']}
-
-        Hola {name or 'usuario'},
-
-        {config['message']}
-
-        Details:
-        {chr(10).join(plain_lines)}
-
-        If you did not perform this action, contact support immediately.
-
-        ---
-        Flutter Play
-        (c) 2026 All rights reserved
-        """
+        plain_text_content = (
+            f"Flutter Play - Security Alert\n\n"
+            f"{config['title']}\n\n"
+            f"Hola {name or 'usuario'},\n\n"
+            f"{config['message']}\n\n"
+            f"Details:\n"
+            f"{chr(10).join(plain_lines)}\n\n"
+            f"Flutter Play - (c) 2026 All rights reserved"
+        )
 
         try:
             message = Mail(
@@ -677,27 +619,20 @@ class EmailService:
     async def send_new_device_alert(
         to_email: str, device_info: dict, name: Optional[str] = None
     ) -> bool:
-        """Send alert when a new device is detected."""
+        """Send alert when a new device is detected without brand PNGs or Device field."""
         clean_email = (to_email or "").strip().lower()
         if not clean_email:
             print("Error sending new device alert: empty recipient")
             return False
 
         if not _get_api_key():
-            print(
-                "⚠️ [EMAIL] SENDGRID_API_KEY no configurada; se omite send_new_device_alert."
-            )
+            print("⚠️ [EMAIL] SENDGRID_API_KEY no configurada; se omite send_new_device_alert.")
             return False
 
         subject = "New Device Detected - Flutter Play"
         info = dict(device_info or {})
         brand_val = info.get("device_brand") or info.get("brand") or "No especificada"
-        model_val = (
-            info.get("device_model")
-            or info.get("model")
-            or info.get("device_name")
-            or "Unknown"
-        )
+        model_val = info.get("device_model") or info.get("model") or "No especificado"
         safe_name = escape(name or "usuario")
 
         html_content = f"""
@@ -744,15 +679,6 @@ class EmailService:
                     margin: 8px 0;
                     color: #CBD5E1;
                 }}
-                .warning {{
-                    background-color: rgba(255,23,68,0.1);
-                    border-left: 4px solid #FF1744;
-                    padding: 12px;
-                    margin-top: 20px;
-                    font-size: 12px;
-                    color: rgba(255,255,255,0.7);
-                    border-radius: 8px;
-                }}
                 .footer {{
                     background-color: #0A0A0A;
                     padding: 20px;
@@ -789,18 +715,13 @@ class EmailService:
                     </p>
                     <div class="device-card">
                         <h3 style="color: #ffffff; margin: 0 0 10px 0;">Device Details:</h3>
-                        <p><strong>Brand:</strong> {_build_brand_html(str(brand_val))}</p>
+                        <p><strong>Brand:</strong> {_build_brand_pill(str(brand_val))}</p>
                         <p><strong>Model:</strong> {escape(str(model_val))}</p>
-                        <p><strong>Device:</strong> {escape(str(info.get('device_name', 'Unknown')))}</p>
                         <p><strong>Type:</strong> {escape(str(info.get('device_type', 'Unknown')))}</p>
                         <p><strong>Browser:</strong> {escape(str(info.get('browser', 'Unknown')))}</p>
                         <p><strong>OS:</strong> {escape(str(info.get('os', 'Unknown')))}</p>
                         <p><strong>IP Address:</strong> {escape(str(info.get('ip_address', 'Unknown')))}</p>
                         <p><strong>Date and Time:</strong> {escape(str(info.get('timestamp', 'Unknown')))}</p>
-                    </div>
-                    <div class="warning">
-                        <strong>Wasn't you?</strong> If you don't recognize this device,
-                        we recommend closing the session remotely and changing your password immediately.
                     </div>
                     <div style="text-align: center;">
                         <a href="{escape(SESSIONS_URL)}" class="button">View my active sessions</a>
@@ -821,29 +742,11 @@ class EmailService:
                 to_emails=clean_email,
                 subject=subject,
                 html_content=html_content,
-                plain_text_content=f"""
-                Flutter Play - New Device Detected
-
-                Hola {name or 'usuario'},
-
-                A login from a new device has been detected.
-
-                Details:
-                - Brand: {brand_val}
-                - Model: {model_val}
-                - Device: {info.get('device_name', 'Unknown')}
-                - Type: {info.get('device_type', 'Unknown')}
-                - Browser: {info.get('browser', 'Unknown')}
-                - OS: {info.get('os', 'Unknown')}
-                - IP: {info.get('ip_address', 'Unknown')}
-                - Date: {info.get('timestamp', 'Unknown')}
-
-                Wasn't you? Log in to your account and check your active sessions.
-
-                ---
-                Flutter Play
-                (c) 2026 All rights reserved
-                """,
+                plain_text_content=(
+                    f"Flutter Play - New Device Detected\n"
+                    f"Brand: {brand_val}\nModel: {model_val}\n"
+                    f"Flutter Play - (c) 2026 All rights reserved"
+                ),
             )
             status_code = await asyncio.to_thread(_send_mail_sync, message)
             print(f"New device alert sent to {clean_email}. Status: {status_code}")
