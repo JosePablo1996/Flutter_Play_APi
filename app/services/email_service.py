@@ -66,6 +66,28 @@ def _build_brand_pill(brand: Optional[str]) -> str:
     return safe_brand
 
 
+def _build_change_type_badge(change_type_value: Optional[str]) -> str:
+    raw = (change_type_value or "").strip()
+    lower = raw.lower()
+    safe_raw = escape(raw)
+
+    if any(token in lower for token in ("disable", "disabled", "revoked", "off")):
+        return (
+            '<span style="display:inline-block;background:#EF4444;color:#FFFFFF;'
+            'padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;'
+            'letter-spacing:0.4px;">DISABLE</span>'
+        )
+
+    if any(token in lower for token in ("enable", "enabled", "activated", "on")):
+        return (
+            '<span style="display:inline-block;background:#16A34A;color:#FFFFFF;'
+            'padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;'
+            'letter-spacing:0.4px;">ENABLE</span>'
+        )
+
+    return safe_raw
+
+
 class EmailService:
     @staticmethod
     async def send_otp_email(
@@ -446,10 +468,13 @@ class EmailService:
         for key, value in safe_details.items():
             if value is not None and str(value).strip() != "":
                 label = escape(key.replace("_", " ").title())
-                val = escape(str(value))
+                if key == "change_type":
+                    val_html = _build_change_type_badge(str(value))
+                else:
+                    val_html = escape(str(value))
                 rows_html += (
                     f"<tr><td style='padding: 5px 0;'><strong>{label}:</strong></td>"
-                    f"<td style='padding: 5px 0; text-align: right;'>{val}</td></tr>"
+                    f"<td style='padding: 5px 0; text-align: right;'>{val_html}</td></tr>"
                 )
 
         details_html = ""
@@ -470,7 +495,24 @@ class EmailService:
             plain_lines.append(f"- Model: {model_val}")
         for k, v in safe_details.items():
             if v is not None and str(v).strip() != "":
-                plain_lines.append(f"- {k.replace('_', ' ').title()}: {v}")
+                if k == "change_type":
+                    lower_v = str(v).lower()
+                    tag = (
+                        "DISABLE"
+                        if any(
+                            t in lower_v
+                            for t in ("disable", "disabled", "revoked", "off")
+                        )
+                        else "ENABLE"
+                        if any(
+                            t in lower_v
+                            for t in ("enable", "enabled", "activated", "on")
+                        )
+                        else str(v)
+                    )
+                    plain_lines.append(f"- Change Type: {tag}")
+                else:
+                    plain_lines.append(f"- {k.replace('_', ' ').title()}: {v}")
 
         html_content = f"""
         <!DOCTYPE html>
