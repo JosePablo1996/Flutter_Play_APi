@@ -2,6 +2,10 @@
 """
 Router de 2FA (Autenticación de Dos Factores).
 
+Cambios v3.2.3:
+- ✅ Programa alerta de inicio de sesión por correo en /verify-login (auth_method="2fa")
+  y en /verify-backup-code (auth_method="2fa_backup_code").
+
 Cambios v3.2.2:
 - ✅ get_2fa_status, verify_2fa y disable_2fa usan get_supabase_admin() para evitar bloqueos de RLS
 - ✅ Validación explícita de filas actualizadas en /verify y /disable
@@ -12,41 +16,37 @@ Cambios v3.2.1 (Script #2.2 bloque 2):
 - ✅ Cero cambios de contrato (endpoints y responses idénticos)
 """
 
-from fastapi import APIRouter, HTTPException, status, Depends, Request
 from datetime import timedelta
+import base64
+from io import BytesIO
+import os
+import random
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
+import httpx
 from pydantic import BaseModel
 import pyotp
 import qrcode
-import base64
-import random
-from io import BytesIO
-import os
-import httpx
 
-from .auth import get_current_user, two_factor_tokens
-from ..database import get_supabase_client, get_supabase_admin
-from ..models import TokenResponse, UserResponse
 from ..auth import (
+    ACCESS_TOKEN_EXPIRE_MINUTES,
     issue_tokens,
     store_refresh_token,
-    ACCESS_TOKEN_EXPIRE_MINUTES,
 )
-
-# ✅ Script #2.2 bloque 2: helpers centralizados
+from ..database import get_supabase_admin, get_supabase_client
+from ..models import TokenResponse, UserResponse
 from ..services.activity_logger import (
     log_activity,
     log_login_history,
     log_security_change,
 )
 from ..services.session_manager import (
-    get_client_info,
     create_user_session,
+    get_client_info,
 )
-
-# ✅ Script #4 bloque 1: setup_store con Redis o memoria
-from ..services.temp_store import setup_store, put_setup_2fa
-
+from ..services.temp_store import put_setup_2fa, setup_store
 from ..utils.datetime_utils import utcnow
+from .auth import get_current_user, schedule_login_alert, two_factor_tokens
 
 router = APIRouter(prefix="/auth/2fa", tags=["2FA"])
 
@@ -106,14 +106,14 @@ async def setup_2fa(
     user_id = current_user.get("sub")
     email = current_user.get("email")
 
-    print(f"🔐 [2FA-SETUP] ==================== INICIO ====================")
+    print("🔐 [2FA-SETUP] ==================== INICIO ====================")
     print(f"🔐 [2FA-SETUP] User ID: {user_id}")
     print(f"🔐 [2FA-SETUP] Email: {email}")
 
-    SUPABASE_URL = os.getenv("SUPABASE_URL")
-    SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY")
+    supabase_url = os.getenv("SUPABASE_URL")
+    supabase_anon_key = os.getenv("SUPABASE_ANON_KEY")
 
-    if not SUPABASE_URL or not SUPABASE_ANON_KEY:
+    if not supabase_url or not supabase_anon_key:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Variables de entorno no configuradas",
@@ -121,9 +121,9 @@ async def setup_2fa(
 
     # Verificar contraseña con Supabase Auth API
     try:
-        auth_url = f"{SUPABASE_URL}/auth/v1/token?grant_type=password"
+        auth_url = f"{supabase_url}/auth/v1/token?grant_type=password"
         headers = {
-            "apikey": SUPABASE_ANON_KEY,
+            "apikey": supabase_anon_key,
             "Content-Type": "application/json",
         }
         data = {"email": email, "password": setup_data.password}
@@ -168,7 +168,7 @@ async def setup_2fa(
     })
 
     print(f"✅ [2FA-SETUP] Secreto generado para: {email}")
-    print(f"🔐 [2FA-SETUP] ==================== FIN ====================")
+    print("🔐 [2FA-SETUP] ==================== FIN ====================")
 
     return {
         "secret": secret,
@@ -297,13 +297,17 @@ async def disable_2fa(
 # ============================================
 
 @router.post("/verify-login", response_model=TokenResponse)
-async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest):
+async def verify_login_2fa(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    request_data: VerifyLogin2FARequest,
+):
     """
     Verificar código 2FA durante el login y crear sesión.
 
     ✅ Emite par completo (access + refresh) con rotación Single Session.
     """
-    print(f"🔐 [2FA-VERIFY-LOGIN] Verificando código")
+    print("🔐 [2FA-VERIFY-LOGIN] Verificando código")
     print(
         f"🔐 [2FA-VERIFY-LOGIN] Token recibido: "
         f"{request_data.temp_token[:30] if request_data.temp_token else 'None'}..."
@@ -312,7 +316,7 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
     client_info = get_client_info(request)
 
     if request_data.temp_token not in two_factor_tokens:
-        print(f"❌ [2FA-VERIFY-LOGIN] Token no encontrado")
+        print("❌ [2FA-VERIFY-LOGIN] Token no encontrado")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Token inválido o expirado",
@@ -322,7 +326,7 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
     print(f"✅ [2FA-VERIFY-LOGIN] Token encontrado para: {token_data.get('email')}")
 
     if token_data.get("expires_at") and utcnow() > token_data["expires_at"]:
-        print(f"❌ [2FA-VERIFY-LOGIN] Token expirado")
+        print("❌ [2FA-VERIFY-LOGIN] Token expirado")
         two_factor_tokens.pop(request_data.temp_token, None)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -342,7 +346,7 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
         print(f"❌ [2FA-VERIFY-LOGIN] Código inválido. Restantes: {remaining}")
 
         if token_data["attempts"] >= 3:
-            print(f"❌ [2FA-VERIFY-LOGIN] Demasiados intentos")
+            print("❌ [2FA-VERIFY-LOGIN] Demasiados intentos")
             two_factor_tokens.pop(request_data.temp_token, None)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -361,14 +365,20 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
     profile = profile_res.data[0] if profile_res.data else {}
 
     user_role = profile.get("role", "user")
+    normalized_email = (profile.get("email") or email or "").strip().lower()
+    full_name = profile.get("full_name") or (
+        normalized_email.split("@")[0] if normalized_email else "usuario"
+    )
     print(f"🔐 [2FA-VERIFY-LOGIN] Rol: {user_role}")
 
-    access_token, refresh_token = issue_tokens(user_id, email, user_role)
-    print(f"✅ [2FA-VERIFY-LOGIN] Par de tokens emitido")
+    access_token, refresh_token = issue_tokens(user_id, normalized_email, user_role)
+    print("✅ [2FA-VERIFY-LOGIN] Par de tokens emitido")
 
     try:
-        await create_user_session(request, user_id, email, access_token, reason="2fa_login")
-        print(f"✅ [2FA-VERIFY-LOGIN] Sesión creada")
+        await create_user_session(
+            request, user_id, normalized_email, access_token, reason="2fa_login"
+        )
+        print("✅ [2FA-VERIFY-LOGIN] Sesión creada")
     except Exception as e:
         print(f"⚠️ [2FA-VERIFY-LOGIN] Error creando sesión: {e}")
 
@@ -380,12 +390,25 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
         ip_address=client_info["ip_address"],
         user_agent=client_info["user_agent"],
     )
-    print(f"✅ [2FA-VERIFY-LOGIN] Refresh token guardado")
+    print("✅ [2FA-VERIFY-LOGIN] Refresh token guardado")
+
+    try:
+        schedule_login_alert(
+            background_tasks,
+            request,
+            client_info,
+            user_id=user_id,
+            user_email=normalized_email,
+            user_name=full_name,
+            auth_method="2fa",
+        )
+    except Exception as e:
+        print(f"⚠️ [2FA-VERIFY-LOGIN] Error programando alerta de login: {e}")
 
     try:
         await log_login_history(
             user_id=user_id,
-            email=email,
+            email=normalized_email,
             login_type="2fa",
             ip_address=client_info["ip_address"],
             user_agent=client_info["user_agent"],
@@ -408,7 +431,7 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
 
     two_factor_tokens.pop(request_data.temp_token, None)
 
-    print(f"✅ [2FA-VERIFY-LOGIN] Login completo para: {email}")
+    print(f"✅ [2FA-VERIFY-LOGIN] Login completo para: {normalized_email}")
 
     return TokenResponse(
         access_token=access_token,
@@ -420,7 +443,7 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
         message="2FA verificado correctamente",
         user=UserResponse(
             id=user_id,
-            email=email,
+            email=normalized_email,
             full_name=profile.get("full_name"),
             student_id=profile.get("student_id"),
             university=profile.get("university"),
@@ -443,6 +466,7 @@ async def verify_login_2fa(request: Request, request_data: VerifyLogin2FARequest
 @router.post("/verify-backup-code", response_model=TokenResponse)
 async def verify_backup_code(
     request: Request,
+    background_tasks: BackgroundTasks,
     backup_code: str,
     temp_token: str,
 ):
@@ -451,7 +475,7 @@ async def verify_backup_code(
 
     ✅ Emite par completo (access + refresh) con rotación Single Session.
     """
-    print(f"🔐 [2FA-BACKUP] Verificando código de respaldo")
+    print("🔐 [2FA-BACKUP] Verificando código de respaldo")
 
     client_info = get_client_info(request)
 
@@ -483,10 +507,16 @@ async def verify_backup_code(
     profile_res = supabase.table("profiles").select("*").eq("id", user_id).execute()
     profile = profile_res.data[0] if profile_res.data else {}
     user_role = profile.get("role", "user")
+    normalized_email = (profile.get("email") or email or "").strip().lower()
+    full_name = profile.get("full_name") or (
+        normalized_email.split("@")[0] if normalized_email else "usuario"
+    )
 
-    access_token, refresh_token = issue_tokens(user_id, email, user_role)
+    access_token, refresh_token = issue_tokens(user_id, normalized_email, user_role)
 
-    await create_user_session(request, user_id, email, access_token, reason="2fa_backup_code")
+    await create_user_session(
+        request, user_id, normalized_email, access_token, reason="2fa_backup_code"
+    )
 
     store_refresh_token(
         user_id=user_id,
@@ -497,9 +527,22 @@ async def verify_backup_code(
         user_agent=client_info["user_agent"],
     )
 
+    try:
+        schedule_login_alert(
+            background_tasks,
+            request,
+            client_info,
+            user_id=user_id,
+            user_email=normalized_email,
+            user_name=full_name,
+            auth_method="2fa_backup_code",
+        )
+    except Exception as e:
+        print(f"⚠️ [2FA-BACKUP] Error programando alerta de login: {e}")
+
     await log_login_history(
         user_id=user_id,
-        email=email,
+        email=normalized_email,
         login_type="backup_code",
         ip_address=client_info["ip_address"],
         user_agent=client_info["user_agent"],
@@ -516,7 +559,7 @@ async def verify_backup_code(
 
     two_factor_tokens.pop(temp_token, None)
 
-    print(f"✅ [2FA-BACKUP] Login con backup code completo para: {email}")
+    print(f"✅ [2FA-BACKUP] Login con backup code completo para: {normalized_email}")
 
     return TokenResponse(
         access_token=access_token,
@@ -528,7 +571,7 @@ async def verify_backup_code(
         message="Verificación con código de respaldo exitosa",
         user=UserResponse(
             id=user_id,
-            email=email,
+            email=normalized_email,
             full_name=profile.get("full_name"),
             student_id=profile.get("student_id"),
             university=profile.get("university"),

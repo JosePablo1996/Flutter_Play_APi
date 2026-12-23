@@ -21,10 +21,11 @@ Uso:
     await log_security_change(user_id=..., change_type="2fa_enable", ...)
 
 Autor: Equipo Flutter Play
-Versión: 1.0.0 (Script #1 bloque 2)
+Versión: 1.0.1
 """
 
 from datetime import datetime
+import os
 from typing import Optional
 
 from ..database import get_supabase_admin
@@ -47,18 +48,6 @@ async def log_activity(
 ) -> Optional[dict]:
     """
     Registra una actividad del usuario en `activity_log`.
-
-    Args:
-        user_id: ID del usuario
-        action: Nombre de la acción (ej: "login", "goal_deposit", "password_changed")
-        details: Diccionario con metadatos opcionales
-        ip_address: IP del cliente
-        user_agent: User-Agent del cliente
-        location: Ubicación textual (ej: "San Salvador, SV")
-        status: "success" | "failed" | "pending"
-
-    Returns:
-        El registro insertado, o None si falla
     """
     try:
         supabase_admin = get_supabase_admin()
@@ -97,20 +86,6 @@ async def log_login_history(
 ) -> Optional[dict]:
     """
     Registra un intento de login en `login_history`.
-
-    Args:
-        user_id: ID del usuario
-        email: Email del usuario
-        login_type: "password" | "otp" | "2fa" | "backup_code" | "passkey"
-        ip_address: IP del cliente
-        user_agent: User-Agent del cliente
-        device_info: Dict con device_name, device_type, browser, os,
-                     device_brand, device_model, device_fingerprint
-        location: Ubicación textual
-        status: "success" | "failed" | "pending"
-
-    Returns:
-        El registro insertado, o None si falla
     """
     try:
         supabase_admin = get_supabase_admin()
@@ -126,7 +101,6 @@ async def log_login_history(
             "created_at": utcnow().isoformat(),
         }
 
-        # Extraer campos del dispositivo si están presentes
         if device_info:
             row["device_name"] = device_info.get("device_name")
             row["device_type"] = device_info.get("device_type")
@@ -165,22 +139,6 @@ async def log_security_change(
     """
     Registra un cambio de seguridad en `security_changes` y opcionalmente
     envía un email al usuario.
-
-    Args:
-        user_id: ID del usuario
-        change_type: "password_change" | "password_reset" | "2fa_enable" |
-                     "2fa_disable" | "session_revoked" | etc.
-        old_value: Valor anterior (opcional, truncado)
-        new_value: Valor nuevo (opcional, truncado)
-        ip_address: IP del cliente
-        user_agent: User-Agent del cliente
-        location: Ubicación textual
-        status: "success" | "failed"
-        details: Metadatos adicionales
-        send_email_alert: Si True, envía email de alerta al usuario
-
-    Returns:
-        El registro insertado, o None si falla
     """
     try:
         supabase_admin = get_supabase_admin()
@@ -199,38 +157,45 @@ async def log_security_change(
 
         print(f"✅ [SECURITY] {change_type} para {user_id[:8]}...")
 
-        # Enviar alerta por email (best-effort, no bloquea si falla)
         if send_email_alert and status == "success":
-            try:
-                user_res = supabase_admin.table("profiles")\
-                    .select("email")\
-                    .eq("id", user_id)\
-                    .execute()
-                user_email = user_res.data[0]["email"] if user_res.data else None
-
-                if user_email:
-                    alert_details = {
-                        "change_type": change_type,
-                        "ip_address": ip_address or "Desconocida",
-                        "location": location or "Ubicación desconocida",
-                        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    }
-                    if details:
-                        alert_details.update(details)
-
-                    # Normalizar tipo de alerta
-                    alert_type = change_type
-                    if change_type in ("password_change", "password_reset"):
-                        alert_type = "password_change"
-
-                    await EmailService.send_security_alert_email(
-                        to_email=user_email,
-                        alert_type=alert_type,
-                        details=alert_details,
-                        name=user_id[:8],
+            if not (os.getenv("SENDGRID_API_KEY") or "").strip():
+                print("⚠️ [SECURITY] SENDGRID_API_KEY no configurada; se omite alerta por correo.")
+            else:
+                try:
+                    user_res = (
+                        supabase_admin.table("profiles")
+                        .select("email, full_name")
+                        .eq("id", user_id)
+                        .execute()
                     )
-            except Exception as email_err:
-                print(f"⚠️ [SECURITY] Error email alerta: {email_err}")
+                    profile_row = user_res.data[0] if user_res.data else {}
+                    user_email = (profile_row.get("email") or "").strip().lower()
+                    display_name = profile_row.get("full_name") or user_id[:8]
+
+                    if user_email:
+                        alert_details = {
+                            "change_type": change_type,
+                            "ip_address": ip_address or "Desconocida",
+                            "location": location or "Ubicación desconocida",
+                            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        }
+                        if details:
+                            alert_details.update(details)
+
+                        alert_type = (
+                            "password_change"
+                            if change_type in ("password_change", "password_reset")
+                            else change_type
+                        )
+
+                        await EmailService.send_security_alert_email(
+                            to_email=user_email,
+                            alert_type=alert_type,
+                            details=alert_details,
+                            name=display_name,
+                        )
+                except Exception as email_err:
+                    print(f"⚠️ [SECURITY] Error email alerta: {email_err}")
 
         return result.data[0] if result.data else None
 

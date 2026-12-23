@@ -1,21 +1,50 @@
+import asyncio
 import os
+from typing import Optional
+
+from dotenv import load_dotenv
 from sendgrid import SendGridAPIClient
 from sendgrid.helpers.mail import Mail
-from dotenv import load_dotenv
 
 load_dotenv()
 
-SENDGRID_API_KEY = os.getenv("SENDGRID_API_KEY")
-FROM_EMAIL = os.getenv("SENDGRID_FROM_EMAIL", "noreply@mibilletera.com")
-FROM_NAME = os.getenv("SENDGRID_FROM_NAME", "Mi Billetera")
+FROM_EMAIL = (os.getenv("SENDGRID_FROM_EMAIL") or "noreply@mibilletera.com").strip()
+FROM_NAME = (os.getenv("SENDGRID_FROM_NAME") or "Mi Billetera").strip()
+SECURITY_URL = (os.getenv("SECURITY_PAGE_URL") or "https://mibilletera.com/security").strip()
+SESSIONS_URL = (
+    os.getenv("SECURITY_SESSIONS_URL") or "https://mibilletera.com/security/sessions"
+).strip()
+
+
+def _get_api_key() -> Optional[str]:
+    api_key = (os.getenv("SENDGRID_API_KEY") or "").strip()
+    return api_key or None
+
+
+def _send_mail_sync(message: Mail) -> Optional[int]:
+    api_key = _get_api_key()
+    if not api_key:
+        return None
+    sg = SendGridAPIClient(api_key)
+    response = sg.send(message)
+    return response.status_code
+
 
 class EmailService:
     @staticmethod
-    async def send_otp_email(to_email: str, otp_code: str, name: str = None):
-        """Send OTP code for password recovery"""
-        
+    async def send_otp_email(to_email: str, otp_code: str, name: Optional[str] = None) -> bool:
+        """Send OTP code for password recovery."""
+        clean_email = (to_email or "").strip().lower()
+        if not clean_email:
+            print("Error sending email: empty recipient")
+            return False
+
+        if not _get_api_key():
+            print("⚠️ [EMAIL] SENDGRID_API_KEY no configurada; se omite send_otp_email.")
+            return False
+
         subject = "Password Recovery - Mi Billetera"
-        
+
         html_content = f"""
         <!DOCTYPE html>
         <html>
@@ -121,47 +150,54 @@ class EmailService:
         </body>
         </html>
         """
-        
+
         plain_text_content = f"""
         Mi Billetera - Recuperacion de Contrasena
-        
+
         Hola {name or 'usuario'},
-        
+
         Has solicitado restablecer tu contrasena.
         Tu codigo de verificacion es: {otp_code}
-        
+
         Este codigo es valido por 10 minutos.
-        
+
         Si no solicitaste este cambio, ignora este correo.
-        
+
         ---
         Mi Billetera - University Banking
         """
-        
+
         try:
             message = Mail(
                 from_email=(FROM_EMAIL, FROM_NAME),
-                to_emails=to_email,
+                to_emails=clean_email,
                 subject=subject,
                 html_content=html_content,
-                plain_text_content=plain_text_content
+                plain_text_content=plain_text_content,
             )
-            
-            sg = SendGridAPIClient(SENDGRID_API_KEY)
-            response = sg.send(message)
-            
-            print(f"Email sent to {to_email}. Status: {response.status_code}")
-            return True
+            status_code = await asyncio.to_thread(_send_mail_sync, message)
+            print(f"Email sent to {clean_email}. Status: {status_code}")
+            return status_code is not None and 200 <= status_code < 300
         except Exception as e:
             print(f"Error sending email: {str(e)}")
             return False
 
     @staticmethod
-    async def send_login_otp_email(to_email: str, otp_code: str, name: str = None):
-        """Send OTP code for passwordless login"""
-        
+    async def send_login_otp_email(
+        to_email: str, otp_code: str, name: Optional[str] = None
+    ) -> bool:
+        """Send OTP code for passwordless login."""
+        clean_email = (to_email or "").strip().lower()
+        if not clean_email:
+            print("Error sending login OTP email: empty recipient")
+            return False
+
+        if not _get_api_key():
+            print("⚠️ [EMAIL] SENDGRID_API_KEY no configurada; se omite send_login_otp_email.")
+            return False
+
         subject = "Access Code - Mi Billetera"
-        
+
         html_content = f"""
         <!DOCTYPE html>
         <html>
@@ -268,37 +304,34 @@ class EmailService:
         </body>
         </html>
         """
-        
+
         plain_text_content = f"""
         Mi Billetera - Codigo de Acceso
-        
+
         Hola {name or 'usuario'},
-        
+
         Has solicitado iniciar sesion en Mi Billetera.
         Tu codigo de verificacion es: {otp_code}
-        
+
         Este codigo es valido por 10 minutos y es de un solo uso.
-        
+
         Si no solicitaste este acceso, ignora este correo.
-        
+
         ---
         Mi Billetera - University Banking
         """
-        
+
         try:
             message = Mail(
                 from_email=(FROM_EMAIL, FROM_NAME),
-                to_emails=to_email,
+                to_emails=clean_email,
                 subject=subject,
                 html_content=html_content,
-                plain_text_content=plain_text_content
+                plain_text_content=plain_text_content,
             )
-            
-            sg = SendGridAPIClient(SENDGRID_API_KEY)
-            response = sg.send(message)
-            
-            print(f"Login OTP email sent to {to_email}. Status: {response.status_code}")
-            return True
+            status_code = await asyncio.to_thread(_send_mail_sync, message)
+            print(f"Login OTP email sent to {clean_email}. Status: {status_code}")
+            return status_code is not None and 200 <= status_code < 300
         except Exception as e:
             print(f"Error sending login OTP email: {str(e)}")
             return False
@@ -309,76 +342,86 @@ class EmailService:
 
     @staticmethod
     async def send_security_alert_email(
-        to_email: str, 
-        alert_type: str, 
+        to_email: str,
+        alert_type: str,
         details: dict,
-        name: str = None
-    ):
-        """
-        Send security alert email.
-        
-        Alert types:
-        - password_change: Password change
-        - 2fa_enable: 2FA activation
-        - 2fa_disable: 2FA deactivation
-        - new_login: New login from unknown device
-        - session_revoked: Session closed remotely
-        """
-        
+        name: Optional[str] = None,
+    ) -> bool:
+        """Send security alert email."""
+        clean_email = (to_email or "").strip().lower()
+        if not clean_email:
+            print("Error sending security alert email: empty recipient")
+            return False
+
+        if not _get_api_key():
+            print(
+                "⚠️ [EMAIL] SENDGRID_API_KEY no configurada; se omite send_security_alert_email."
+            )
+            return False
+
         subject = f"Security Alert - {alert_type.replace('_', ' ').title()} - Mi Billetera"
-        
-        # Configuration by alert type
+
         alert_config = {
             "password_change": {
                 "title": "Password Changed",
                 "color": "#FF1744",
-                "icon": "??",
-                "message": "Your account password has been changed."
+                "icon": "🔐",
+                "message": "Your account password has been changed.",
             },
             "2fa_enable": {
                 "title": "Two-Factor Authentication Activated",
                 "color": "#00E676",
-                "icon": "???",
-                "message": "Two-factor authentication has been activated on your account."
+                "icon": "🛡️",
+                "message": "Two-factor authentication has been activated on your account.",
             },
             "2fa_disable": {
                 "title": "Two-Factor Authentication Deactivated",
                 "color": "#FF1744",
-                "icon": "??",
-                "message": "Two-factor authentication has been deactivated on your account."
+                "icon": "⚠️",
+                "message": "Two-factor authentication has been deactivated on your account.",
             },
             "new_login": {
                 "title": "New Login Detected",
                 "color": "#2979FF",
-                "icon": "??",
-                "message": "A new login has been detected on your account."
+                "icon": "🔔",
+                "message": "A new login has been detected on your account.",
             },
             "session_revoked": {
                 "title": "Session Closed Remotely",
                 "color": "#FF9800",
-                "icon": "??",
-                "message": "A remote session has been closed on your account."
-            }
+                "icon": "🚪",
+                "message": "A remote session has been closed on your account.",
+            },
         }
-        
-        config = alert_config.get(alert_type, {
-            "title": "Security Alert",
-            "color": "#FF1744",
-            "icon": "??",
-            "message": "Activity has been detected on your account."
-        })
-        
-        # Build additional details
+
+        config = alert_config.get(
+            alert_type,
+            {
+                "title": "Security Alert",
+                "color": "#FF1744",
+                "icon": "⚠️",
+                "message": "Activity has been detected on your account.",
+            },
+        )
+
+        safe_details = details or {}
         details_html = ""
-        if details:
-            details_html = "<div style='margin-top: 20px; padding: 15px; background-color: #1A1A1A; border-radius: 12px;'>"
-            details_html += "<h3 style='margin: 0 0 10px 0; color: #ffffff; font-size: 14px;'>Details:</h3>"
-            details_html += "<table style='width: 100%; font-size: 12px; color: #94a3b8;'>"
-            for key, value in details.items():
+        if safe_details:
+            details_html = (
+                "<div style='margin-top: 20px; padding: 15px; "
+                "background-color: #1A1A1A; border-radius: 12px;'>"
+                "<h3 style='margin: 0 0 10px 0; color: #ffffff; font-size: 14px;'>Details:</h3>"
+                "<table style='width: 100%; font-size: 12px; color: #94a3b8;'>"
+            )
+            for key, value in safe_details.items():
                 if value:
-                    details_html += f"<tr><td style='padding: 4px 0;'><strong>{key.replace('_', ' ').title()}:</strong></td><td style='padding: 4px 0; text-align: right;'>{value}</td></tr>"
+                    details_html += (
+                        f"<tr><td style='padding: 4px 0;'>"
+                        f"<strong>{key.replace('_', ' ').title()}:</strong></td>"
+                        f"<td style='padding: 4px 0; text-align: right;'>{value}</td></tr>"
+                    )
             details_html += "</table></div>"
-        
+
         html_content = f"""
         <!DOCTYPE html>
         <html>
@@ -481,7 +524,7 @@ class EmailService:
                         Your account may be at risk.
                     </div>
                     <div style="text-align: center;">
-                        <a href="https://mibilletera.com/security" class="button">Check my security</a>
+                        <a href="{SECURITY_URL}" class="button">Check my security</a>
                     </div>
                 </div>
                 <div class="footer">
@@ -493,52 +536,60 @@ class EmailService:
         </body>
         </html>
         """
-        
+
         plain_text_content = f"""
         Mi Billetera - Security Alert
-        
+
         {config['title']}
-        
+
         Hola {name or 'usuario'},
-        
+
         {config['message']}
-        
+
         Details:
-        {chr(10).join([f"- {k.replace('_', ' ').title()}: {v}" for k, v in details.items() if v])}
-        
+        {chr(10).join([f"- {k.replace('_', ' ').title()}: {v}" for k, v in safe_details.items() if v])}
+
         If you did not perform this action, contact support immediately.
-        
+
         ---
         Mi Billetera - University Banking
         """
-        
+
         try:
             message = Mail(
                 from_email=(FROM_EMAIL, FROM_NAME),
-                to_emails=to_email,
+                to_emails=clean_email,
                 subject=subject,
                 html_content=html_content,
-                plain_text_content=plain_text_content
+                plain_text_content=plain_text_content,
             )
-            
-            sg = SendGridAPIClient(SENDGRID_API_KEY)
-            response = sg.send(message)
-            
-            print(f"Security alert email sent to {to_email}. Type: {alert_type}. Status: {response.status_code}")
-            return True
+            status_code = await asyncio.to_thread(_send_mail_sync, message)
+            print(
+                f"Security alert email sent to {clean_email}. "
+                f"Type: {alert_type}. Status: {status_code}"
+            )
+            return status_code is not None and 200 <= status_code < 300
         except Exception as e:
             print(f"Error sending security alert email: {str(e)}")
             return False
 
     @staticmethod
-    async def send_new_device_alert(to_email: str, device_info: dict, name: str = None):
-        """
-        Send alert when a new device is detected.
-        Especially useful for suspicious logins.
-        """
-        
+    async def send_new_device_alert(
+        to_email: str, device_info: dict, name: Optional[str] = None
+    ) -> bool:
+        """Send alert when a new device is detected."""
+        clean_email = (to_email or "").strip().lower()
+        if not clean_email:
+            print("Error sending new device alert: empty recipient")
+            return False
+
+        if not _get_api_key():
+            print("⚠️ [EMAIL] SENDGRID_API_KEY no configurada; se omite send_new_device_alert.")
+            return False
+
         subject = "New Device Detected - Mi Billetera"
-        
+        info = device_info or {}
+
         html_content = f"""
         <!DOCTYPE html>
         <html>
@@ -622,19 +673,19 @@ class EmailService:
                     </p>
                     <div class="device-card">
                         <h3 style="color: #ffffff; margin: 0 0 10px 0;">Device Details:</h3>
-                        <p><strong>Device:</strong> {device_info.get('device_name', 'Unknown')}</p>
-                        <p><strong>Type:</strong> {device_info.get('device_type', 'Unknown')}</p>
-                        <p><strong>Browser:</strong> {device_info.get('browser', 'Unknown')}</p>
-                        <p><strong>OS:</strong> {device_info.get('os', 'Unknown')}</p>
-                        <p><strong>IP Address:</strong> {device_info.get('ip_address', 'Unknown')}</p>
-                        <p><strong>Date and Time:</strong> {device_info.get('timestamp', 'Unknown')}</p>
+                        <p><strong>Device:</strong> {info.get('device_name', 'Unknown')}</p>
+                        <p><strong>Type:</strong> {info.get('device_type', 'Unknown')}</p>
+                        <p><strong>Browser:</strong> {info.get('browser', 'Unknown')}</p>
+                        <p><strong>OS:</strong> {info.get('os', 'Unknown')}</p>
+                        <p><strong>IP Address:</strong> {info.get('ip_address', 'Unknown')}</p>
+                        <p><strong>Date and Time:</strong> {info.get('timestamp', 'Unknown')}</p>
                     </div>
                     <div class="warning">
                         <strong>Wasn't you?</strong> If you don't recognize this device,
                         we recommend closing the session remotely and changing your password immediately.
                     </div>
                     <div style="text-align: center;">
-                        <a href="https://mibilletera.com/security/sessions" class="button">View my active sessions</a>
+                        <a href="{SESSIONS_URL}" class="button">View my active sessions</a>
                     </div>
                 </div>
                 <div class="footer">
@@ -642,42 +693,40 @@ class EmailService:
                     <p>(c) 2024 All rights reserved</p>
                 </div>
             </div>
+        </body>
         </html>
         """
-        
+
         try:
             message = Mail(
                 from_email=(FROM_EMAIL, FROM_NAME),
-                to_emails=to_email,
+                to_emails=clean_email,
                 subject=subject,
                 html_content=html_content,
                 plain_text_content=f"""
                 Mi Billetera - New Device Detected
-                
+
                 Hola {name or 'usuario'},
-                
+
                 A login from a new device has been detected.
-                
+
                 Details:
-                - Device: {device_info.get('device_name', 'Unknown')}
-                - Type: {device_info.get('device_type', 'Unknown')}
-                - Browser: {device_info.get('browser', 'Unknown')}
-                - OS: {device_info.get('os', 'Unknown')}
-                - IP: {device_info.get('ip_address', 'Unknown')}
-                - Date: {device_info.get('timestamp', 'Unknown')}
-                
+                - Device: {info.get('device_name', 'Unknown')}
+                - Type: {info.get('device_type', 'Unknown')}
+                - Browser: {info.get('browser', 'Unknown')}
+                - OS: {info.get('os', 'Unknown')}
+                - IP: {info.get('ip_address', 'Unknown')}
+                - Date: {info.get('timestamp', 'Unknown')}
+
                 Wasn't you? Log in to your account and check your active sessions.
-                
+
                 ---
                 Mi Billetera - University Banking
-                """
+                """,
             )
-            
-            sg = SendGridAPIClient(SENDGRID_API_KEY)
-            response = sg.send(message)
-            
-            print(f"New device alert sent to {to_email}. Status: {response.status_code}")
-            return True
+            status_code = await asyncio.to_thread(_send_mail_sync, message)
+            print(f"New device alert sent to {clean_email}. Status: {status_code}")
+            return status_code is not None and 200 <= status_code < 300
         except Exception as e:
             print(f"Error sending new device alert: {str(e)}")
             return False

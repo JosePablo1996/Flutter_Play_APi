@@ -21,6 +21,13 @@ def _get_supabase_admin():
     return create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
 
 
+def _clean_optional(value: str | None) -> str:
+    cleaned = (value or "").strip()
+    if not cleaned or cleaned.lower() in ("unknown", "null", "none", "other"):
+        return ""
+    return cleaned
+
+
 def _resolve_identity(
     supabase_admin,
     user_id: str,
@@ -67,8 +74,8 @@ def _build_device_label(
     fallback_label: str,
     user_agent: str,
 ) -> str:
-    brand = (device_brand or "").strip()
-    model = (device_model or "").strip()
+    brand = _clean_optional(device_brand)
+    model = _clean_optional(device_model)
 
     if brand and model:
         if model.lower().startswith(brand.lower()):
@@ -76,12 +83,9 @@ def _build_device_label(
         return f"{brand} {model}"
     if model:
         return model
-    if fallback_label and fallback_label.strip().lower() not in (
-        "",
-        "unknown",
-        "dispositivo",
-    ):
-        return fallback_label.strip()
+    fallback = _clean_optional(fallback_label)
+    if fallback and fallback.lower() != "dispositivo":
+        return fallback
     return (user_agent or "Dispositivo desconocido").strip()[:80]
 
 
@@ -91,16 +95,15 @@ def _build_device_hash(
     device_model: str | None,
     os_name: str | None,
     user_agent: str,
-) -> str:
-    basis = "|".join(
-        [
-            (device_brand or "").strip().lower(),
-            (device_model or "").strip().lower(),
-            (os_name or "").strip().lower(),
-            (user_agent or "").strip().lower(),
-        ]
-    )
-    return hashlib.sha256(basis.encode("utf-8")).hexdigest()
+) -> tuple[str, bool]:
+    brand = _clean_optional(device_brand).lower()
+    model = _clean_optional(device_model).lower()
+    os_val = _clean_optional(os_name).lower()
+    ua_val = _clean_optional(user_agent).lower()
+
+    has_reliable_fingerprint = bool(brand or model or os_val)
+    basis = "|".join([brand, model, os_val, ua_val])
+    return hashlib.sha256(basis.encode("utf-8")).hexdigest(), has_reliable_fingerprint
 
 
 def _format_auth_method(auth_method: str) -> str:
@@ -108,6 +111,7 @@ def _format_auth_method(auth_method: str) -> str:
         "password": "Contraseña",
         "otp": "Código OTP",
         "2fa": "Autenticación en dos pasos (2FA)",
+        "2fa_backup_code": "Código de respaldo 2FA",
         "biometric": "Biometría / Huella",
     }
     return labels.get((auth_method or "").strip().lower(), auth_method or "Desconocido")
@@ -153,10 +157,10 @@ def _send_alert_email_sendgrid_sync(
     )
 
     extra_rows = ""
-    if os_version:
-        extra_rows += f"<li><strong>Sistema:</strong> {escape(os_version)}</li>"
-    if app_version:
-        extra_rows += f"<li><strong>App:</strong> {escape(app_version)}</li>"
+    if _clean_optional(os_version):
+        extra_rows += f"<li><strong>Sistema:</strong> {escape(os_version.strip())}</li>"
+    if _clean_optional(app_version):
+        extra_rows += f"<li><strong>App:</strong> {escape(app_version.strip())}</li>"
 
     html_body = f"""
     <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #111827; max-width: 560px; margin: 0 auto;">
@@ -241,7 +245,7 @@ def record_login_and_maybe_alert_sync(
             fallback_label=device_label,
             user_agent=user_agent,
         )
-        device_hash = _build_device_hash(
+        device_hash, has_reliable_fingerprint = _build_device_hash(
             device_brand=device_brand,
             device_model=device_model,
             os_name=os_name,
@@ -250,7 +254,11 @@ def record_login_and_maybe_alert_sync(
 
         # 1. Leer preferencia de alertas del usuario (por defecto activa si no hay fila)
         email_alerts_enabled = True
-        alert_on_every_login = False
+        alert_on_every_login = os.getenv("LOGIN_ALERTS_EVERY_LOGIN", "true").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
         try:
             settings_res = (
                 supabase_admin.table("user_settings")
@@ -262,24 +270,26 @@ def record_login_and_maybe_alert_sync(
             settings_row = settings_res.data[0] if settings_res.data else None
             if settings_row:
                 email_alerts_enabled = bool(settings_row.get("email_alerts_enabled", True))
-                alert_on_every_login = bool(settings_row.get("alert_on_every_login", False))
+                if "alert_on_every_login" in settings_row and settings_row.get("alert_on_every_login") is not None:
+                    alert_on_every_login = bool(settings_row.get("alert_on_every_login"))
         except Exception as e:
             print(f"⚠️ [LOGIN_ALERTS] Error leyendo user_settings: {e}")
 
         # 2. Detectar si el dispositivo/huella ya había entrado antes
         is_new_device = True
-        try:
-            seen_res = (
-                supabase_admin.table("login_history")
-                .select("id")
-                .eq("user_id", user_id)
-                .eq("device_hash", device_hash)
-                .limit(1)
-                .execute()
-            )
-            is_new_device = not bool(seen_res.data)
-        except Exception as e:
-            print(f"⚠️ [LOGIN_ALERTS] Error consultando device_hash en login_history: {e}")
+        if has_reliable_fingerprint:
+            try:
+                seen_res = (
+                    supabase_admin.table("login_history")
+                    .select("id")
+                    .eq("user_id", user_id)
+                    .eq("device_hash", device_hash)
+                    .limit(1)
+                    .execute()
+                )
+                is_new_device = not bool(seen_res.data)
+            except Exception as e:
+                print(f"⚠️ [LOGIN_ALERTS] Error consultando device_hash en login_history: {e}")
 
         should_send_alert = email_alerts_enabled and (
             is_new_device or alert_on_every_login

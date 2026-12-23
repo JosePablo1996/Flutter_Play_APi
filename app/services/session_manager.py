@@ -1,32 +1,11 @@
 # backend/app/services/session_manager.py
 """
 Gestor centralizado de sesiones y detección de dispositivos.
-
-Antes:
-- `get_client_info`, `get_device_model`, `get_device_brand`,
-  `get_device_fingerprint`, `create_user_session` estaban DUPLICADOS
-  en auth.py, sessions.py, two_factor.py y webauthn.py.
-- El detector de POCO/Samsung/Xiaomi solo vivía en sessions.py.
-
-Ahora:
-- Todo consolidado aquí. Los 4 routers importan de este módulo.
-
-Uso:
-    from ..services.session_manager import (
-        get_client_info,
-        create_user_session,
-    )
-
-    client_info = get_client_info(request)
-    await create_user_session(request, user_id, email, access_token)
-
-Autor: Equipo Flutter Play
-Versión: 1.0.0 (Script #1 bloque 2)
 """
 
+from datetime import datetime, timedelta
 import re
 import secrets
-from datetime import datetime, timedelta
 from typing import Optional
 
 from fastapi import Request
@@ -36,7 +15,6 @@ from ..utils.datetime_utils import utcnow
 from ..utils.session_utils import revoke_all_user_sessions
 from .activity_logger import log_activity
 
-# Import opcional de user_agents (detección avanzada)
 try:
     from user_agents import parse
     HAS_USER_AGENTS = True
@@ -45,17 +23,20 @@ except ImportError:
     print("⚠️ [session_manager] user-agents no instalado. Usando detección básica.")
 
 
-# ============================================
-# DETECCIÓN DE DISPOSITIVO
-# ============================================
+def _clean_header(request: Request, name: str) -> Optional[str]:
+    raw = (request.headers.get(name) or "").strip()
+    if not raw or raw.lower() in ("unknown", "null", "none", "other"):
+        return None
+    return raw
+
 
 def get_device_type(user_agent: str) -> str:
     """Detecta tipo de dispositivo desde User-Agent."""
     ua = user_agent.lower()
-    if 'mobile' in ua or 'android' in ua or 'iphone' in ua:
-        return 'Mobile'
     if 'tablet' in ua or 'ipad' in ua:
         return 'Tablet'
+    if 'mobile' in ua or 'android' in ua or 'iphone' in ua:
+        return 'Mobile'
     if 'mac' in ua or 'windows' in ua or 'linux' in ua:
         return 'Desktop'
     return 'Unknown'
@@ -97,88 +78,81 @@ def get_device_model(user_agent: str) -> str:
     """Detecta modelo específico del dispositivo."""
     ua = user_agent.lower()
 
-    # Laptops / PCs
     if 'thinkpad' in ua:
         return "Lenovo ThinkPad"
-    elif 'latitude' in ua:
+    if 'latitude' in ua:
         return "Dell Latitude"
-    elif 'xps' in ua:
+    if 'xps' in ua:
         return "Dell XPS"
-    elif 'macbook' in ua:
+    if 'macbook' in ua:
         return "Apple MacBook"
-    elif 'surface' in ua:
+    if 'surface' in ua:
         return "Microsoft Surface"
-    elif 'spectre' in ua:
+    if 'spectre' in ua:
         return "HP Spectre"
-    elif 'elitebook' in ua:
+    if 'elitebook' in ua:
         return "HP EliteBook"
-    elif 'precision' in ua:
+    if 'precision' in ua:
         return "Dell Precision"
-    elif 'ideapad' in ua:
+    if 'ideapad' in ua:
         return "Lenovo IdeaPad"
-    elif 'yoga' in ua:
+    if 'yoga' in ua:
         return "Lenovo Yoga"
-    elif 'zenbook' in ua:
+    if 'zenbook' in ua:
         return "ASUS ZenBook"
-    elif 'rog' in ua:
+    if 'rog' in ua:
         return "ASUS ROG"
-    elif 'legion' in ua:
+    if 'legion' in ua:
         return "Lenovo Legion"
-    # Samsung
-    elif 'sm-a' in ua or 'galaxy a' in ua:
+    if 'sm-a' in ua or 'galaxy a' in ua:
         match = re.search(r'SM-A\d+', ua.upper())
         return f"Samsung Galaxy {match.group()}" if match else "Samsung Galaxy A Series"
-    elif 'sm-s' in ua or 'galaxy s' in ua:
+    if 'sm-s' in ua or 'galaxy s' in ua:
         match = re.search(r'SM-S\d+', ua.upper())
         return f"Samsung Galaxy {match.group()}" if match else "Samsung Galaxy S Series"
-    elif 'sm-z' in ua or 'galaxy z' in ua:
+    if 'sm-z' in ua or 'galaxy z' in ua:
         return "Samsung Galaxy Z Series"
-    elif 'sm-n' in ua or 'galaxy note' in ua:
+    if 'sm-n' in ua or 'galaxy note' in ua:
         return "Samsung Galaxy Note"
-    elif 'samsung' in ua:
+    if 'samsung' in ua:
         return "Samsung Galaxy"
-    # POCO / Xiaomi
-    elif 'poco x6 pro' in ua:
+    if 'poco x6 pro' in ua:
         return "POCO X6 Pro"
-    elif 'poco x7 pro' in ua:
+    if 'poco x7 pro' in ua:
         return "POCO X7 Pro"
-    elif 'poco f6' in ua:
+    if 'poco f6' in ua:
         return "POCO F6"
-    elif 'poco m6' in ua:
+    if 'poco m6' in ua:
         return "POCO M6"
-    elif 'poco' in ua:
+    if 'poco' in ua:
         return "POCO Phone"
-    elif 'redmi pad' in ua:
+    if 'redmi pad' in ua:
         return "Redmi Pad SE"
-    elif 'redmi note' in ua:
+    if 'redmi note' in ua:
         return "Redmi Note"
-    elif 'redmi' in ua:
+    if 'redmi' in ua:
         return "Redmi Phone"
-    elif 'xiaomi 13' in ua:
+    if 'xiaomi 13' in ua:
         return "Xiaomi 13"
-    elif 'xiaomi 12' in ua:
+    if 'xiaomi 12' in ua:
         return "Xiaomi 12"
-    elif 'xiaomi 14' in ua:
+    if 'xiaomi 14' in ua:
         return "Xiaomi 14"
-    elif 'xiaomi mix' in ua:
+    if 'xiaomi mix' in ua:
         return "Xiaomi Mix"
-    elif 'xiaomi' in ua:
+    if 'xiaomi' in ua:
         return "Xiaomi Phone"
-    # OnePlus
-    elif 'oneplus' in ua:
+    if 'oneplus' in ua:
         match = re.search(r'oneplus\s?(\d+)', ua)
         return f"OnePlus {match.group(1)}" if match else "OnePlus Phone"
-    # Google Pixel
-    elif 'pixel' in ua:
+    if 'pixel' in ua:
         match = re.search(r'pixel\s?(\d+)', ua)
         return f"Google Pixel {match.group(1)}" if match else "Google Pixel"
-    # Huawei / Honor
-    elif 'huawei' in ua:
+    if 'huawei' in ua:
         return "Huawei Phone"
-    elif 'honor' in ua:
+    if 'honor' in ua:
         return "Honor Phone"
-    # Apple
-    elif 'iphone' in ua:
+    if 'iphone' in ua:
         match = re.search(r'iphone(\d+,\d+)', ua)
         if match:
             model_map = {
@@ -193,25 +167,23 @@ def get_device_model(user_agent: str) -> str:
             }
             return model_map.get(match.group(1), "iPhone")
         return "iPhone"
-    elif 'ipad' in ua:
+    if 'ipad' in ua:
         return "iPad"
-    # Motorola
-    elif 'moto g' in ua:
+    if 'moto g' in ua:
         return "Motorola Moto G"
-    elif 'moto e' in ua:
+    if 'moto e' in ua:
         return "Motorola Moto E"
-    elif 'motorola' in ua:
+    if 'motorola' in ua:
         return "Motorola Phone"
-    # Fallback
-    elif 'windows' in ua:
+    if 'windows' in ua:
         return "PC Windows"
-    elif 'mac' in ua:
+    if 'mac' in ua:
         return "Mac"
-    elif 'linux' in ua:
+    if 'linux' in ua:
         return "PC Linux"
-    elif 'android' in ua:
+    if 'android' in ua:
         return "Dispositivo Android"
-    elif 'ios' in ua:
+    if 'ios' in ua:
         return "Dispositivo iOS"
 
     return "Dispositivo Desconocido"
@@ -223,37 +195,35 @@ def get_device_brand(user_agent: str) -> str:
 
     if 'samsung' in ua or 'sm-' in ua:
         return "Samsung"
-    elif 'poco' in ua:
+    if 'poco' in ua:
         return "POCO"
-    elif 'xiaomi' in ua or 'redmi' in ua:
+    if 'xiaomi' in ua or 'redmi' in ua:
         return "Xiaomi"
-    elif 'oneplus' in ua:
+    if 'oneplus' in ua:
         return "OnePlus"
-    elif 'google' in ua or 'pixel' in ua:
+    if 'google' in ua or 'pixel' in ua:
         return "Google"
-    elif 'huawei' in ua:
+    if 'huawei' in ua:
         return "Huawei"
-    elif 'honor' in ua:
+    if 'honor' in ua:
         return "Honor"
-    elif 'iphone' in ua or 'ipad' in ua:
+    if 'iphone' in ua or 'ipad' in ua or 'macbook' in ua or 'mac' in ua:
         return "Apple"
-    elif 'macbook' in ua or 'mac' in ua:
-        return "Apple"
-    elif 'lenovo' in ua or 'thinkpad' in ua:
+    if 'lenovo' in ua or 'thinkpad' in ua:
         return "Lenovo"
-    elif 'dell' in ua:
+    if 'dell' in ua:
         return "Dell"
-    elif 'hp' in ua or 'elitebook' in ua or 'spectre' in ua:
+    if 'hp' in ua or 'elitebook' in ua or 'spectre' in ua:
         return "HP"
-    elif 'asus' in ua:
+    if 'asus' in ua:
         return "ASUS"
-    elif 'microsoft' in ua or 'surface' in ua:
+    if 'microsoft' in ua or 'surface' in ua:
         return "Microsoft"
-    elif 'motorola' in ua or 'moto' in ua:
+    if 'motorola' in ua or 'moto' in ua:
         return "Motorola"
-    elif 'nokia' in ua:
+    if 'nokia' in ua:
         return "Nokia"
-    elif 'sony' in ua:
+    if 'sony' in ua:
         return "Sony"
     return "Desconocido"
 
@@ -266,19 +236,17 @@ def get_device_fingerprint(user_agent: str) -> str:
     if HAS_USER_AGENTS:
         ua = parse(user_agent)
         os_family = ua.os.family if ua.os else "Unknown"
-        if ua.is_mobile:
-            device_family = "Mobile"
-        elif ua.is_tablet:
+        if ua.is_tablet:
             device_family = "Tablet"
+        elif ua.is_mobile:
+            device_family = "Mobile"
         elif ua.is_pc:
             device_family = "Desktop"
         else:
             device_family = "Unknown"
     else:
-        # Fallback sin user_agents
-        device_type = get_device_type(user_agent)
+        device_family = get_device_type(user_agent)
         os_family = get_os(user_agent)
-        device_family = device_type
 
     return f"{device_brand}|{device_model}|{os_family}|{device_family}"
 
@@ -295,25 +263,19 @@ def get_client_ip(request: Request) -> str:
 
 
 def get_client_info(request: Request) -> dict:
-    """
-    Información completa del cliente para almacenar en `user_sessions`.
-
-    Retorna:
-        dict con device_type, browser, os, device_brand, device_model,
-             device_name, device_fingerprint, ip_address, user_agent, timestamp
-    """
+    """Información completa del cliente priorizando cabeceras nativas de Flutter."""
     user_agent = request.headers.get("user-agent", "")
 
     if HAS_USER_AGENTS:
         ua = parse(user_agent)
-        if ua.is_mobile:
-            device_type = "Mobile"
-        elif ua.is_tablet:
+        if ua.is_tablet:
             device_type = "Tablet"
+        elif ua.is_mobile:
+            device_type = "Mobile"
         elif ua.is_pc:
             device_type = "Desktop"
         else:
-            device_type = "Unknown"
+            device_type = get_device_type(user_agent)
         browser = ua.browser.family if ua.browser else "Unknown"
         os_name = ua.os.family if ua.os else "Unknown"
     else:
@@ -321,38 +283,56 @@ def get_client_info(request: Request) -> dict:
         browser = get_browser(user_agent)
         os_name = get_os(user_agent)
 
-    device_model = get_device_model(user_agent)
-    device_brand = get_device_brand(user_agent)
+    header_brand = _clean_header(request, "x-device-brand")
+    header_model = _clean_header(request, "x-device-model")
+    header_os = _clean_header(request, "x-os-name")
+    header_os_version = _clean_header(request, "x-os-version")
+    header_app_version = _clean_header(request, "x-app-version")
+
+    device_brand = header_brand or get_device_brand(user_agent)
+    device_model = header_model or get_device_model(user_agent)
+    os_final = header_os or os_name
+
+    if header_model and "pad" in header_model.lower():
+        device_type = "Tablet"
+    elif header_model and device_type == "Unknown":
+        device_type = "Mobile"
 
     ip_address = get_client_ip(request)
 
-    if device_model != "Dispositivo Desconocido":
-        if device_brand != "Desconocido" and device_brand not in device_model:
+    if header_model:
+        if header_brand and not header_model.lower().startswith(header_brand.lower()):
+            device_name = f"{header_brand} {header_model} (Flutter App)"
+        else:
+            device_name = f"{header_model} (Flutter App)"
+    elif device_model != "Dispositivo Desconocido":
+        if device_brand != "Desconocido" and device_brand.lower() not in device_model.lower():
             device_name = f"{device_brand} {device_model} ({browser})"
         else:
             device_name = f"{device_model} ({browser})"
     else:
-        device_name = f"{device_type} - {os_name} ({browser})"
+        device_name = f"{device_type} - {os_final} ({browser})"
 
-    device_fingerprint = get_device_fingerprint(user_agent)
+    device_fingerprint = (
+        f"{device_brand}|{device_model}|{os_final}|{device_type}"
+        if (header_brand or header_model)
+        else get_device_fingerprint(user_agent)
+    )
 
     return {
         "device_type": device_type,
-        "browser": browser,
-        "os": os_name,
+        "browser": "Flutter App" if header_model else browser,
+        "os": f"{os_final} {header_os_version}".strip() if header_os_version else os_final,
         "device_brand": device_brand,
         "device_model": device_model,
         "device_name": device_name,
         "device_fingerprint": device_fingerprint,
+        "app_version": header_app_version,
         "ip_address": ip_address,
         "user_agent": user_agent,
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
 
-
-# ============================================
-# CREACIÓN DE SESIÓN (SINGLE SESSION)
-# ============================================
 
 async def create_user_session(
     request: Request,
@@ -361,19 +341,7 @@ async def create_user_session(
     session_token: Optional[str] = None,
     reason: str = "new_login",
 ) -> Optional[dict]:
-    """
-    Crea una nueva sesión revocando las anteriores (Single Session).
-
-    Args:
-        request: Request de FastAPI (para extraer client_info)
-        user_id: ID del usuario
-        email: Email del usuario
-        session_token: Token de la sesión (por defecto = access_token)
-        reason: Razón de la rotación (new_login, 2fa_login, passkey_login)
-
-    Returns:
-        El registro de sesión creado, o None si falla
-    """
+    """Crea una nueva sesión revocando las anteriores (Single Session)."""
     try:
         supabase_admin = get_supabase_admin()
         client_info = get_client_info(request)
@@ -381,7 +349,6 @@ async def create_user_session(
         if not session_token:
             session_token = secrets.token_urlsafe(64)
 
-        # 1) Revocar sesiones anteriores
         revoked_count = await revoke_all_user_sessions(
             user_id=user_id,
             except_token=None,
@@ -401,7 +368,6 @@ async def create_user_session(
                 user_agent=client_info["user_agent"],
             )
 
-        # 2) Limpieza de token duplicado (idempotente)
         try:
             supabase_admin.table("user_sessions")\
                 .delete()\
@@ -410,7 +376,6 @@ async def create_user_session(
         except Exception as e:
             print(f"⚠️ [CREATE_SESSION] Limpieza: {e}")
 
-        # 3) Crear nueva sesión
         session_data = {
             "user_id": user_id,
             "email": email,
@@ -446,10 +411,6 @@ async def create_user_session(
         traceback.print_exc()
         return None
 
-
-# ============================================
-# PRINT DE INICIALIZACIÓN
-# ============================================
 
 print("✅ [session_manager.py] Módulo cargado")
 print("   - get_client_info()")

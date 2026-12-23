@@ -163,6 +163,17 @@ def _clean_header(request: Request, header_name: str) -> Optional[str]:
     return raw
 
 
+def _extract_request_location(request: Request, client_info: dict) -> Optional[str]:
+    for header in ("x-geo-location", "cf-ipcity", "x-vercel-ip-city"):
+        val = _clean_header(request, header)
+        if val:
+            return val
+    loc = client_info.get("location")
+    if isinstance(loc, str) and loc.strip() and loc.strip().lower() != "unknown":
+        return loc.strip()
+    return None
+
+
 def _schedule_login_alert(
     background_tasks: BackgroundTasks,
     request: Request,
@@ -186,6 +197,7 @@ def _schedule_login_alert(
     os_name = _clean_header(request, "x-os-name")
     os_version = _clean_header(request, "x-os-version")
     app_version = _clean_header(request, "x-app-version")
+    location_label = _extract_request_location(request, client_info)
 
     if device_brand and device_model:
         device_label = (
@@ -209,13 +221,16 @@ def _schedule_login_alert(
         ip_address=ip_address,
         user_agent=user_agent,
         device_label=device_label,
-        location_label=None,
+        location_label=location_label,
         device_brand=device_brand,
         device_model=device_model,
         os_name=os_name,
         os_version=os_version,
         app_version=app_version,
     )
+
+
+schedule_login_alert = _schedule_login_alert
 
 
 # ============================================

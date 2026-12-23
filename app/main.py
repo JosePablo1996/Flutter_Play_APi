@@ -2,7 +2,11 @@
 """
 Punto de entrada de la API.
 
-Versión: 3.6.3 (Alertas de login con email en historial, OTP endurecido y metadatos de dispositivo)
+Versión: 3.6.4 (Alertas de login con email en historial, OTP endurecido y metadatos de dispositivo)
+
+Cambios v3.6.4:
+- ✅ Agrupación explícita de rutas two_factor en logs de arranque
+- ✅ Exposición de X-Device-Resolved en CORS para trazabilidad opcional
 
 Cambios v3.6.3:
 - ✅ Actualización de versión de la API y limpieza del título (sin referencia universitaria)
@@ -84,7 +88,7 @@ logger.propagate = False
 # ============================================
 # CONFIGURACIÓN DE LA APLICACIÓN
 # ============================================
-API_VERSION = "3.6.3"
+API_VERSION = "3.6.4"
 
 
 @asynccontextmanager
@@ -101,6 +105,7 @@ async def lifespan(app: FastAPI):
         logger.error(f"Error conectando a Supabase: {e}")
 
     grouped_routes = {
+        "two_factor": [],
         "auth": [],
         "goals": [],
         "budgets": [],
@@ -179,6 +184,7 @@ app.add_middleware(
         "X-Limit",
         "X-Offset",
         "X-Password-History-Notice",
+        "X-Device-Resolved",
     ],
     max_age=3600,
 )
