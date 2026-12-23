@@ -73,16 +73,18 @@ def get_device_type(user_agent: str) -> str:
 def get_browser(user_agent: str) -> str:
     """Detecta navegador desde User-Agent."""
     ua = (user_agent or "").lower()
-    if "chrome" in ua and "edg" not in ua and "opr" not in ua:
-        return "Chrome"
-    if "firefox" in ua:
-        return "Firefox"
-    if "safari" in ua and "chrome" not in ua:
-        return "Safari"
-    if "edg" in ua:
+    if "brave" in ua:
+        return "Brave"
+    if "edg" in ua or "edge" in ua:
         return "Edge"
     if "opr" in ua or "opera" in ua:
         return "Opera"
+    if "firefox" in ua:
+        return "Firefox"
+    if "chrome" in ua and "safari" in ua:
+        return "Chrome"
+    if "safari" in ua and "chrome" not in ua:
+        return "Safari"
     return "Navegador web"
 
 
@@ -308,12 +310,26 @@ def get_client_info(request: Request) -> dict:
             device_type = "Desktop"
         else:
             device_type = get_device_type(user_agent)
-        browser = ua.browser.family if ua.browser else "Navegador web"
-        os_name = ua.os.family if ua.os else "Web"
+        browser = ua.browser.family if ua.browser else get_browser(user_agent)
+        os_name = ua.os.family if ua.os else get_os(user_agent)
     else:
         device_type = get_device_type(user_agent)
         browser = get_browser(user_agent)
         os_name = get_os(user_agent)
+
+    # Priorizar cabecera explícita del frontend web (útil para Brave) y Client Hints
+    header_browser = _clean_header(request, "x-client-browser")
+    hint_brands = (_clean_header(request, "sec-ch-ua") or "").lower()
+    if header_browser:
+        browser = header_browser
+    elif "brave" in hint_brands:
+        browser = "Brave"
+    elif "microsoft edge" in hint_brands:
+        browser = "Edge"
+    elif browser.lower() in ("chrome", "other", "unknown"):
+        detected = get_browser(user_agent)
+        if detected != "Navegador web":
+            browser = detected
 
     header_brand = _clean_header(request, "x-device-brand")
     header_model = _clean_header(request, "x-device-model")
@@ -333,6 +349,7 @@ def get_client_info(request: Request) -> dict:
     elif header_model and device_type == "Web":
         device_type = "Mobile"
 
+    is_web = not bool(header_model) and device_type in ("Desktop", "Web")
     ip_address = get_client_ip(request)
 
     if header_model:
@@ -357,6 +374,7 @@ def get_client_info(request: Request) -> dict:
     return {
         "device_type": device_type,
         "browser": "Flutter App" if header_model else browser,
+        "is_web": is_web,
         "os": f"{os_final} {header_os_version}".strip() if header_os_version else os_final,
         "device_brand": device_brand,
         "device_model": device_model,

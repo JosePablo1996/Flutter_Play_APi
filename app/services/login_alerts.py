@@ -72,6 +72,17 @@ _BRAND_EMAIL_STYLES: dict[str, tuple[str, str]] = {
     "web": ("#475569", "#FFFFFF"),
 }
 
+_KNOWN_BROWSERS = {
+    "firefox": "Firefox",
+    "brave": "Brave",
+    "chrome": "Chrome",
+    "edge": "Edge",
+    "edg": "Edge",
+    "opera": "Opera",
+    "opr": "Opera",
+    "safari": "Safari",
+}
+
 
 def _get_supabase_admin():
     if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
@@ -162,6 +173,53 @@ def _normalize_brand_and_model(
         brand = _infer_web_brand(model.lower(), os_lower, ua_lower)
 
     return brand, model
+
+
+def _normalize_browser_name(browser: str | None, user_agent: str) -> str:
+    clean = _clean_optional(browser)
+    lower = clean.lower()
+    if lower in _KNOWN_BROWSERS:
+        return _KNOWN_BROWSERS[lower]
+
+    ua = (user_agent or "").lower()
+    if "brave" in ua:
+        return "Brave"
+    if "edg" in ua or "edge" in ua:
+        return "Edge"
+    if "opr" in ua or "opera" in ua:
+        return "Opera"
+    if "firefox" in ua:
+        return "Firefox"
+    if "chrome" in ua and "safari" in ua:
+        return "Chrome"
+    if "safari" in ua and "chrome" not in ua:
+        return "Safari"
+
+    return clean or "Navegador web"
+
+
+def _is_web_login(
+    *,
+    is_web: bool | None,
+    browser: str | None,
+    app_version: str | None,
+    os_name: str | None,
+    user_agent: str,
+) -> bool:
+    if is_web is not None:
+        return bool(is_web)
+    if _clean_optional(app_version):
+        return False
+
+    browser_clean = _clean_optional(browser).lower()
+    if browser_clean in _KNOWN_BROWSERS or browser_clean == "navegador web":
+        return True
+
+    ua_lower = (user_agent or "").lower()
+    if any(token in ua_lower for token in ("mozilla/", "firefox", "edg/", "opr/", "brave")):
+        return "wv" not in ua_lower and "; wv)" not in ua_lower
+
+    return _clean_optional(os_name).lower() in ("windows", "macos", "linux", "web")
 
 
 def _resolve_identity(
@@ -282,6 +340,9 @@ def _send_alert_email_sendgrid_sync(
     device_model: str,
     os_name: str | None,
     os_version: str | None,
+    browser: str | None,
+    is_web: bool | None,
+    user_agent: str,
     app_version: str | None,
     ip_address: str,
     occurred_at: str,
@@ -309,6 +370,14 @@ def _send_alert_email_sendgrid_sync(
     safe_ip = escape(ip_address)
     safe_occurred_at = escape(occurred_at)
     system_label = _format_system_label(os_name, os_version)
+    web_login = _is_web_login(
+        is_web=is_web,
+        browser=browser,
+        app_version=app_version,
+        os_name=os_name,
+        user_agent=user_agent,
+    )
+    browser_label = _normalize_browser_name(browser, user_agent)
 
     status_text = (
         "Nuevo dispositivo detectado"
@@ -319,6 +388,8 @@ def _send_alert_email_sendgrid_sync(
     extra_rows = ""
     if system_label:
         extra_rows += f"<li><strong>Sistema:</strong> {escape(system_label)}</li>"
+    if web_login:
+        extra_rows += f"<li><strong>Navegador:</strong> {escape(browser_label)}</li>"
     if _clean_optional(app_version):
         extra_rows += f"<li><strong>App:</strong> {escape(app_version.strip())}</li>"
 
@@ -387,6 +458,8 @@ def record_login_and_maybe_alert_sync(
     device_model: str | None = None,
     os_name: str | None = None,
     os_version: str | None = None,
+    browser: str | None = None,
+    is_web: bool | None = None,
     app_version: str | None = None,
 ) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
@@ -502,6 +575,9 @@ def record_login_and_maybe_alert_sync(
                 device_model=normalized_model,
                 os_name=os_name,
                 os_version=os_version,
+                browser=browser,
+                is_web=is_web,
+                user_agent=user_agent,
                 app_version=app_version,
                 ip_address=ip_address,
                 occurred_at=now.strftime("%Y-%m-%d %H:%M:%S UTC"),
