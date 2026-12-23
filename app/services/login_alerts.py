@@ -41,6 +41,7 @@ _BRAND_ALIASES: dict[str, str] = {
     "microsoft": "Microsoft",
     "windows": "Windows",
     "linux": "Linux",
+    "android": "Android",
     "web": "Web",
 }
 
@@ -69,6 +70,7 @@ _BRAND_EMAIL_STYLES: dict[str, tuple[str, str]] = {
     "windows": ("#0078D4", "#FFFFFF"),
     "microsoft": ("#0078D4", "#FFFFFF"),
     "linux": ("#334155", "#FFFFFF"),
+    "android": ("#16A34A", "#FFFFFF"),
     "web": ("#475569", "#FFFFFF"),
 }
 
@@ -106,8 +108,15 @@ def _clean_optional(value: str | None) -> str:
     return cleaned
 
 
+def _is_android_signal(model: str | None, os_name: str | None, user_agent: str | None) -> bool:
+    combined = f"{model or ''} {os_name or ''} {user_agent or ''}".lower()
+    return "android" in combined
+
+
 def _infer_web_brand(model_lower: str, os_lower: str, ua_lower: str) -> str:
     combined = f"{model_lower} {os_lower} {ua_lower}"
+    if "android" in combined:
+        return "Android"
     if any(token in combined for token in ("mac", "darwin", "iphone", "ipad", "ios")):
         return "Apple"
     if any(token in combined for token in ("windows", "win64", "win32", "wow64")):
@@ -117,6 +126,24 @@ def _infer_web_brand(model_lower: str, os_lower: str, ua_lower: str) -> str:
     return "Web"
 
 
+def _clean_model_prefix(model: str, is_android_web: bool) -> str:
+    cleaned = re.sub(
+        r"^(no especificada|no especificado|desconocido|desconocida)\s+",
+        "",
+        model,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    if is_android_web:
+        cleaned = re.sub(r"\bandroid\s+pc\s+linux\b", "Navegador Android", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\bpc\s+linux\b", "Android", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+        if cleaned.lower() in ("", "linux", "android"):
+            return "Navegador Android"
+
+    return cleaned
+
+
 def _normalize_brand_and_model(
     *,
     device_brand: str | None,
@@ -124,39 +151,38 @@ def _normalize_brand_and_model(
     fallback_label: str,
     user_agent: str,
     os_name: str | None = None,
+    is_web: bool | None = None,
 ) -> tuple[str, str]:
     raw_brand = _clean_optional(device_brand)
     raw_model = _clean_optional(device_model)
     fallback = _clean_optional(fallback_label)
     ua_lower = (user_agent or "").lower()
     os_lower = _clean_optional(os_name).lower()
+    is_android_web = bool(is_web) and _is_android_signal(raw_model or fallback, os_name, user_agent)
 
     model_key = raw_model.lower()
-    if model_key in _MODEL_ALIASES:
+    if model_key in _MODEL_ALIASES and not is_android_web:
         return _MODEL_ALIASES[model_key]
 
     model = raw_model
     if not model and fallback and fallback.lower() not in ("dispositivo", "dispositivo desconocido"):
         model = fallback
 
-    model = re.sub(
-        r"^(no especificada|no especificado|desconocido|desconocida)\s+",
-        "",
-        model,
-        flags=re.IGNORECASE,
-    ).strip()
+    model = _clean_model_prefix(model, is_android_web)
 
     brand_key = raw_brand.lower()
     brand = _BRAND_ALIASES.get(brand_key, raw_brand)
 
     model_lower = model.lower()
-    if "poco" in model_lower:
+    if is_android_web:
+        brand = "Android"
+    elif "poco" in model_lower:
         brand = "POCO"
     elif "redmi" in model_lower or "xiaomi" in model_lower:
         brand = "Xiaomi"
     elif not brand:
         for token, canonical in _BRAND_ALIASES.items():
-            if token in ("windows", "linux", "web", "macos", "ios"):
+            if token in ("windows", "linux", "android", "web", "macos", "ios"):
                 continue
             if re.search(rf"\b{re.escape(token)}\b", model_lower) or re.search(
                 rf"\b{re.escape(token)}\b", ua_lower
@@ -168,7 +194,7 @@ def _normalize_brand_and_model(
         model = model[len(brand) + 1 :].strip()
 
     if not model:
-        model = (user_agent or "Navegador web").strip()[:80]
+        model = "Navegador Android" if is_android_web else (user_agent or "Navegador web").strip()[:80]
     if not brand:
         brand = _infer_web_brand(model.lower(), os_lower, ua_lower)
 
@@ -219,7 +245,7 @@ def _is_web_login(
     if any(token in ua_lower for token in ("mozilla/", "firefox", "edg/", "opr/", "brave")):
         return "wv" not in ua_lower and "; wv)" not in ua_lower
 
-    return _clean_optional(os_name).lower() in ("windows", "macos", "linux", "web")
+    return _clean_optional(os_name).lower() in ("windows", "macos", "linux", "android", "web")
 
 
 def _resolve_identity(
@@ -272,9 +298,12 @@ def _build_device_label(*, device_brand: str, device_model: str) -> str:
     return model or brand or "Navegador web"
 
 
-def _format_system_label(os_name: str | None, os_version: str | None) -> str:
+def _format_system_label(os_name: str | None, os_version: str | None, is_android_web: bool = False) -> str:
     name = _clean_optional(os_name)
     version = _clean_optional(os_version)
+
+    if is_android_web and (not name or name.lower() == "linux"):
+        name = "Android"
 
     if version and name and version.lower().startswith(name.lower()):
         return version
@@ -315,6 +344,8 @@ def _build_pill_html(label: str, style_key: str | None = None) -> str:
     key = (style_key or label).strip().lower()
     if key in ("macos", "mac os x", "ios"):
         key = "apple"
+    if key.startswith("android"):
+        key = "android"
     style = _BRAND_EMAIL_STYLES.get(key)
     safe_label = escape(label)
 
@@ -368,13 +399,6 @@ def _send_alert_email_sendgrid_sync(
         print("⚠️ [LOGIN_ALERTS] SENDGRID_API_KEY o SENDGRID_FROM_EMAIL no configurados")
         return False
 
-    safe_name = escape(user_name)
-    safe_email = escape(to_email)
-    safe_method = escape(_format_auth_method(auth_method))
-    safe_model = escape(device_model)
-    safe_ip = escape(ip_address)
-    safe_occurred_at = escape(occurred_at)
-
     web_login = _is_web_login(
         is_web=is_web,
         browser=browser,
@@ -382,11 +406,21 @@ def _send_alert_email_sendgrid_sync(
         os_name=os_name,
         user_agent=user_agent,
     )
+    is_android_web = web_login and _is_android_signal(device_model, os_name, user_agent)
+
+    safe_name = escape(user_name)
+    safe_email = escape(to_email)
+    safe_method = escape(_format_auth_method(auth_method))
+    clean_model = _clean_model_prefix(device_model, is_android_web)
+    safe_model = escape(clean_model)
+    safe_ip = escape(ip_address)
+    safe_occurred_at = escape(occurred_at)
+
     browser_label = _normalize_browser_name(browser, user_agent)
-    system_label = _format_system_label(os_name, os_version)
+    system_label = _format_system_label(os_name, os_version, is_android_web=is_android_web)
     if not system_label and web_login:
         system_label = _infer_web_brand(
-            device_model.lower(),
+            clean_model.lower(),
             "",
             (user_agent or "").lower(),
         )
@@ -398,7 +432,8 @@ def _send_alert_email_sendgrid_sync(
     )
 
     if web_login:
-        os_badge = _build_pill_html(system_label or "Web", os_name or system_label)
+        os_key = "Android" if is_android_web else (os_name or system_label)
+        os_badge = _build_pill_html(system_label or "Web", os_key)
         identity_rows = (
             f"<li><strong>S.O:</strong> {os_badge}</li>"
             f"<li><strong>Modelo:</strong> {safe_model}</li>"
@@ -502,6 +537,12 @@ def record_login_and_maybe_alert_sync(
             fallback_label=device_label,
             user_agent=user_agent,
             os_name=os_name,
+            is_web=is_web,
+        )
+        effective_os_name = (
+            "Android"
+            if bool(is_web) and _is_android_signal(normalized_model, os_name, user_agent)
+            else os_name
         )
         resolved_device_label = _build_device_label(
             device_brand=normalized_brand,
@@ -510,7 +551,7 @@ def record_login_and_maybe_alert_sync(
         device_hash, has_reliable_fingerprint = _build_device_hash(
             device_brand=normalized_brand,
             device_model=normalized_model,
-            os_name=os_name,
+            os_name=effective_os_name,
             user_agent=user_agent,
         )
 
@@ -596,7 +637,7 @@ def record_login_and_maybe_alert_sync(
                 auth_method=auth_method,
                 device_brand=normalized_brand,
                 device_model=normalized_model,
-                os_name=os_name,
+                os_name=effective_os_name,
                 os_version=os_version,
                 browser=browser,
                 is_web=is_web,

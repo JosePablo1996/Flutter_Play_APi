@@ -47,14 +47,16 @@ def _clean_client_hint_platform(request: Request) -> Optional[str]:
     if not platform:
         return None
     lower = platform.lower()
+    if "android" in lower:
+        return "Android"
+    if "ios" in lower or "iphone" in lower or "ipad" in lower:
+        return "iOS"
     if "windows" in lower:
         return "Windows"
-    if "mac" in lower or "ios" in lower:
+    if "mac" in lower:
         return "Apple"
     if "linux" in lower:
         return "Linux"
-    if "android" in lower:
-        return "Android"
     return platform
 
 
@@ -89,18 +91,18 @@ def get_browser(user_agent: str) -> str:
 
 
 def get_os(user_agent: str) -> str:
-    """Detecta SO desde User-Agent."""
+    """Detecta SO desde User-Agent priorizando móviles antes de Linux/Darwin."""
     ua = (user_agent or "").lower()
+    if "android" in ua:
+        return "Android"
+    if "ios" in ua or "iphone" in ua or "ipad" in ua:
+        return "iOS"
     if "windows" in ua:
         return "Windows"
     if "mac" in ua or "darwin" in ua:
         return "macOS"
     if "linux" in ua or "x11" in ua:
         return "Linux"
-    if "android" in ua:
-        return "Android"
-    if "ios" in ua or "iphone" in ua or "ipad" in ua:
-        return "iOS"
     return "Web"
 
 
@@ -205,16 +207,16 @@ def get_device_model(user_agent: str) -> str:
         return "Motorola Moto E"
     if "motorola" in ua:
         return "Motorola Phone"
+    if "android" in ua:
+        return "Navegador Android"
+    if "ios" in ua:
+        return "Navegador iOS"
     if "windows" in ua:
         return "PC Windows"
     if "mac" in ua or "darwin" in ua:
         return "Mac"
     if "linux" in ua or "x11" in ua:
         return "PC Linux"
-    if "android" in ua:
-        return "Dispositivo Android"
-    if "ios" in ua:
-        return "Dispositivo iOS"
 
     return "Navegador web"
 
@@ -255,6 +257,8 @@ def get_device_brand(user_agent: str) -> str:
         return "Nokia"
     if "sony" in ua:
         return "Sony"
+    if "android" in ua:
+        return "Android"
     if "windows" in ua or "win64" in ua or "wow64" in ua:
         return "Windows"
     if "linux" in ua or "x11" in ua:
@@ -269,7 +273,7 @@ def get_device_fingerprint(user_agent: str) -> str:
 
     if HAS_USER_AGENTS:
         ua = parse(user_agent)
-        os_family = ua.os.family if ua.os else "Web"
+        os_family = ua.os.family if ua.os else get_os(user_agent)
         if ua.is_tablet:
             device_family = "Tablet"
         elif ua.is_mobile:
@@ -340,16 +344,21 @@ def get_client_info(request: Request) -> dict:
     hint_platform = _clean_client_hint_platform(request)
     hint_model = _clean_header(request, "sec-ch-ua-model")
 
+    os_final = header_os or hint_platform or get_os(user_agent) or os_name
+    if os_final.lower() == "linux" and "android" in (user_agent or "").lower():
+        os_final = "Android"
+
     device_brand = header_brand or hint_platform or get_device_brand(user_agent)
     device_model = header_model or hint_model or get_device_model(user_agent)
-    os_final = header_os or hint_platform or os_name
+    if not header_model and not hint_model and "pc linux" in device_model.lower() and os_final == "Android":
+        device_model = "Navegador Android"
 
     if header_model and "pad" in header_model.lower():
         device_type = "Tablet"
     elif header_model and device_type == "Web":
         device_type = "Mobile"
 
-    is_web = not bool(header_model) and device_type in ("Desktop", "Web")
+    is_web = not bool(header_model)
     ip_address = get_client_ip(request)
 
     if header_model:
@@ -357,13 +366,13 @@ def get_client_info(request: Request) -> dict:
             device_name = f"{header_brand} {header_model} (Flutter App)"
         else:
             device_name = f"{header_model} (Flutter App)"
-    elif device_model != "Navegador web":
+    elif device_model not in ("Navegador web", "Navegador Android", "Navegador iOS"):
         if device_brand != "Web" and device_brand.lower() not in device_model.lower():
             device_name = f"{device_brand} {device_model} ({browser})"
         else:
             device_name = f"{device_model} ({browser})"
     else:
-        device_name = f"{device_type} - {os_final} ({browser})"
+        device_name = f"{os_final} ({browser})"
 
     device_fingerprint = (
         f"{device_brand}|{device_model}|{os_final}|{device_type}"
