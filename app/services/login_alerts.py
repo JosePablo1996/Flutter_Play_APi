@@ -1,4 +1,3 @@
-# backend/app/services/login_alerts.py
 from datetime import datetime, timezone
 import hashlib
 from html import escape
@@ -14,7 +13,6 @@ load_dotenv()
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
 SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
-BRAND_LOGO_BASE_URL = os.getenv("BRAND_LOGO_BASE_URL", "").strip().rstrip("/")
 
 _BRAND_ALIASES: dict[str, str] = {
     "xiaomi": "Xiaomi",
@@ -42,25 +40,27 @@ _BRAND_ALIASES: dict[str, str] = {
 }
 
 _MODEL_ALIASES: dict[str, tuple[str, str]] = {
-    "2412dpc0ag": ("POCO", "POCO X7 Pro"),
-    "2412dpc0ai": ("POCO", "POCO X7 Pro"),
-    "2311drk48g": ("POCO", "POCO X6 Pro 5G"),
-    "23122pcd1g": ("POCO", "POCO X6 Pro 5G"),
+    "2412dpc0ag": ("POCO", "X7 Pro"),
+    "2412dpc0ai": ("POCO", "X7 Pro"),
+    "poco x7 pro": ("POCO", "X7 Pro"),
+    "2311drk48g": ("POCO", "X6 Pro 5G"),
+    "23122pcd1g": ("POCO", "X6 Pro 5G"),
     "23073rpbfg": ("Xiaomi", "Redmi Pad SE"),
     "23073rpbfi": ("Xiaomi", "Redmi Pad SE"),
     "sm-a356e": ("Samsung", "Galaxy A35"),
     "sm-a356b": ("Samsung", "Galaxy A35"),
 }
 
-_BRAND_EMAIL_STYLES: dict[str, tuple[str, str, str]] = {
-    "poco": ("#FFD400", "#111827", "poco.png"),
-    "xiaomi": ("#FF6900", "#FFFFFF", "xiaomi.png"),
-    "samsung": ("#1428A0", "#FFFFFF", "samsung.png"),
-    "motorola": ("#5C92FA", "#FFFFFF", "motorola.png"),
-    "lg": ("#A50034", "#FFFFFF", "lg.png"),
-    "nokia": ("#124191", "#FFFFFF", "nokia.png"),
-    "google": ("#4285F4", "#FFFFFF", "google.png"),
-    "apple": ("#111827", "#FFFFFF", "apple.png"),
+_BRAND_EMAIL_STYLES: dict[str, tuple[str, str]] = {
+    "poco": ("#FFD400", "#111827"),
+    "xiaomi": ("#FF6900", "#FFFFFF"),
+    "redmi": ("#FF6900", "#FFFFFF"),
+    "samsung": ("#1428A0", "#FFFFFF"),
+    "motorola": ("#5C92FA", "#FFFFFF"),
+    "lg": ("#A50034", "#FFFFFF"),
+    "nokia": ("#124191", "#FFFFFF"),
+    "google": ("#4285F4", "#FFFFFF"),
+    "apple": ("#111827", "#FFFFFF"),
 }
 
 
@@ -112,6 +112,9 @@ def _normalize_brand_and_model(
             ):
                 brand = canonical
                 break
+
+    if brand and model.lower().startswith(brand.lower() + " "):
+        model = model[len(brand) + 1 :].strip()
 
     if not model:
         model = (user_agent or "Dispositivo desconocido").strip()[:80]
@@ -215,26 +218,18 @@ def _build_brand_badge_html(device_brand: str) -> str:
     style = _BRAND_EMAIL_STYLES.get(key)
     safe_brand = escape(device_brand)
 
-    logo_img = ""
-    if BRAND_LOGO_BASE_URL and style:
-        logo_url = f"{BRAND_LOGO_BASE_URL}/{style[2]}"
-        logo_img = (
-            f'<img src="{escape(logo_url)}" alt="{safe_brand}" '
-            f'height="16" style="vertical-align:middle;margin-right:6px;border-radius:3px;" />'
-        )
-
     if style:
-        bg, fg, _ = style
+        bg, fg = style
         return (
-            f'<span style="display:inline-flex;align-items:center;background:{bg};color:{fg};'
-            f'padding:2px 8px;border-radius:999px;font-size:12px;font-weight:700;">'
-            f"{logo_img}{safe_brand}</span>"
+            f'<span style="display:inline-block;background:{bg};color:{fg};'
+            f'padding:2px 9px;border-radius:999px;font-size:12px;font-weight:700;">'
+            f"{safe_brand}</span>"
         )
 
     return (
-        f'<span style="display:inline-flex;align-items:center;background:#E5E7EB;color:#111827;'
-        f'padding:2px 8px;border-radius:999px;font-size:12px;font-weight:700;">'
-        f"{logo_img}{safe_brand}</span>"
+        f'<span style="display:inline-block;background:#E5E7EB;color:#111827;'
+        f'padding:2px 9px;border-radius:999px;font-size:12px;font-weight:700;">'
+        f"{safe_brand}</span>"
     )
 
 
@@ -245,7 +240,6 @@ def _send_alert_email_sendgrid_sync(
     auth_method: str,
     device_brand: str,
     device_model: str,
-    device_label: str,
     os_name: str | None,
     os_version: str | None,
     app_version: str | None,
@@ -272,7 +266,6 @@ def _send_alert_email_sendgrid_sync(
     safe_method = escape(_format_auth_method(auth_method))
     brand_badge = _build_brand_badge_html(device_brand)
     safe_model = escape(device_model)
-    safe_device = escape(device_label)
     safe_ip = escape(ip_address)
     safe_occurred_at = escape(occurred_at)
     system_label = _format_system_label(os_name, os_version)
@@ -301,7 +294,6 @@ def _send_alert_email_sendgrid_sync(
           <li><strong>Método:</strong> {safe_method}</li>
           <li><strong>Marca:</strong> {brand_badge}</li>
           <li><strong>Modelo:</strong> {safe_model}</li>
-          <li><strong>Dispositivo:</strong> {safe_device}</li>
           {extra_rows}
           <li><strong>Dirección IP:</strong> {safe_ip}</li>
           <li><strong>Fecha (UTC):</strong> {safe_occurred_at}</li>
@@ -385,7 +377,6 @@ def record_login_and_maybe_alert_sync(
             user_agent=user_agent,
         )
 
-        # 1. Leer preferencia de alertas del usuario (por defecto activa si no hay fila)
         email_alerts_enabled = True
         alert_on_every_login = os.getenv("LOGIN_ALERTS_EVERY_LOGIN", "true").strip().lower() in (
             "1",
@@ -411,7 +402,6 @@ def record_login_and_maybe_alert_sync(
         except Exception as e:
             print(f"⚠️ [LOGIN_ALERTS] Error leyendo user_settings: {e}")
 
-        # 2. Detectar si el dispositivo/huella ya había entrado antes
         is_new_device = True
         if has_reliable_fingerprint:
             try:
@@ -431,7 +421,6 @@ def record_login_and_maybe_alert_sync(
             is_new_device or alert_on_every_login
         )
 
-        # 3. Registrar acceso en public.login_history sin ubicación desconocida
         inserted_id = None
         if not resolved_email:
             print(
@@ -462,7 +451,6 @@ def record_login_and_maybe_alert_sync(
             except Exception as e:
                 print(f"⚠️ [LOGIN_ALERTS] Error insertando en login_history: {e}")
 
-        # 4. Enviar alerta por SendGrid y actualizar alert_sent según resultado real
         email_sent = False
         if should_send_alert and resolved_email:
             email_sent = _send_alert_email_sendgrid_sync(
@@ -471,7 +459,6 @@ def record_login_and_maybe_alert_sync(
                 auth_method=auth_method,
                 device_brand=normalized_brand,
                 device_model=normalized_model,
-                device_label=resolved_device_label,
                 os_name=os_name,
                 os_version=os_version,
                 app_version=app_version,
