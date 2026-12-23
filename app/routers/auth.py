@@ -2,6 +2,9 @@
 """
 Router de autenticación.
 
+Cambios v3.6.5:
+- ✅ Alinea el reenvío de metadatos de dispositivo/web y Client Hints hacia login_alerts / session_manager.
+
 Cambios v3.6.4:
 - ✅ Soporte opcional de X-Login-Reason: biometric en /refresh (sin alertar en renovaciones silenciosas).
 - ✅ Conserva alerta biométrica explícita en /biometric/login (auth_method="biometric").

@@ -22,138 +22,166 @@ except ImportError:
     HAS_USER_AGENTS = False
     print("⚠️ [session_manager] user-agents no instalado. Usando detección básica.")
 
+_INVALID_VALUES = {
+    "",
+    "unknown",
+    "null",
+    "none",
+    "other",
+    "desconocido",
+    "desconocida",
+    "no especificada",
+    "no especificado",
+}
+
 
 def _clean_header(request: Request, name: str) -> Optional[str]:
-    raw = (request.headers.get(name) or "").strip()
-    if not raw or raw.lower() in ("unknown", "null", "none", "other"):
+    raw = (request.headers.get(name) or "").strip().strip('"')
+    if raw.lower() in _INVALID_VALUES:
         return None
     return raw
 
 
+def _clean_client_hint_platform(request: Request) -> Optional[str]:
+    platform = _clean_header(request, "sec-ch-ua-platform")
+    if not platform:
+        return None
+    lower = platform.lower()
+    if "windows" in lower:
+        return "Windows"
+    if "mac" in lower or "ios" in lower:
+        return "Apple"
+    if "linux" in lower:
+        return "Linux"
+    if "android" in lower:
+        return "Android"
+    return platform
+
+
 def get_device_type(user_agent: str) -> str:
     """Detecta tipo de dispositivo desde User-Agent."""
-    ua = user_agent.lower()
-    if 'tablet' in ua or 'ipad' in ua:
-        return 'Tablet'
-    if 'mobile' in ua or 'android' in ua or 'iphone' in ua:
-        return 'Mobile'
-    if 'mac' in ua or 'windows' in ua or 'linux' in ua:
-        return 'Desktop'
-    return 'Unknown'
+    ua = (user_agent or "").lower()
+    if "tablet" in ua or "ipad" in ua:
+        return "Tablet"
+    if "mobile" in ua or "android" in ua or "iphone" in ua:
+        return "Mobile"
+    if "mac" in ua or "windows" in ua or "linux" in ua:
+        return "Desktop"
+    return "Web"
 
 
 def get_browser(user_agent: str) -> str:
     """Detecta navegador desde User-Agent."""
-    ua = user_agent.lower()
-    if 'chrome' in ua and 'edg' not in ua and 'opr' not in ua:
-        return 'Chrome'
-    if 'firefox' in ua:
-        return 'Firefox'
-    if 'safari' in ua and 'chrome' not in ua:
-        return 'Safari'
-    if 'edg' in ua:
-        return 'Edge'
-    if 'opr' in ua or 'opera' in ua:
-        return 'Opera'
-    return 'Unknown'
+    ua = (user_agent or "").lower()
+    if "chrome" in ua and "edg" not in ua and "opr" not in ua:
+        return "Chrome"
+    if "firefox" in ua:
+        return "Firefox"
+    if "safari" in ua and "chrome" not in ua:
+        return "Safari"
+    if "edg" in ua:
+        return "Edge"
+    if "opr" in ua or "opera" in ua:
+        return "Opera"
+    return "Navegador web"
 
 
 def get_os(user_agent: str) -> str:
     """Detecta SO desde User-Agent."""
-    ua = user_agent.lower()
-    if 'windows' in ua:
-        return 'Windows'
-    if 'mac' in ua:
-        return 'macOS'
-    if 'linux' in ua:
-        return 'Linux'
-    if 'android' in ua:
-        return 'Android'
-    if 'ios' in ua or 'iphone' in ua or 'ipad' in ua:
-        return 'iOS'
-    return 'Unknown'
+    ua = (user_agent or "").lower()
+    if "windows" in ua:
+        return "Windows"
+    if "mac" in ua or "darwin" in ua:
+        return "macOS"
+    if "linux" in ua or "x11" in ua:
+        return "Linux"
+    if "android" in ua:
+        return "Android"
+    if "ios" in ua or "iphone" in ua or "ipad" in ua:
+        return "iOS"
+    return "Web"
 
 
 def get_device_model(user_agent: str) -> str:
     """Detecta modelo específico del dispositivo."""
-    ua = user_agent.lower()
+    ua = (user_agent or "").lower()
 
-    if 'thinkpad' in ua:
+    if "thinkpad" in ua:
         return "Lenovo ThinkPad"
-    if 'latitude' in ua:
+    if "latitude" in ua:
         return "Dell Latitude"
-    if 'xps' in ua:
+    if "xps" in ua:
         return "Dell XPS"
-    if 'macbook' in ua:
+    if "macbook" in ua:
         return "Apple MacBook"
-    if 'surface' in ua:
+    if "surface" in ua:
         return "Microsoft Surface"
-    if 'spectre' in ua:
+    if "spectre" in ua:
         return "HP Spectre"
-    if 'elitebook' in ua:
+    if "elitebook" in ua:
         return "HP EliteBook"
-    if 'precision' in ua:
+    if "precision" in ua:
         return "Dell Precision"
-    if 'ideapad' in ua:
+    if "ideapad" in ua:
         return "Lenovo IdeaPad"
-    if 'yoga' in ua:
+    if "yoga" in ua:
         return "Lenovo Yoga"
-    if 'zenbook' in ua:
+    if "zenbook" in ua:
         return "ASUS ZenBook"
-    if 'rog' in ua:
+    if "rog" in ua:
         return "ASUS ROG"
-    if 'legion' in ua:
+    if "legion" in ua:
         return "Lenovo Legion"
-    if 'sm-a' in ua or 'galaxy a' in ua:
-        match = re.search(r'SM-A\d+', ua.upper())
+    if "sm-a" in ua or "galaxy a" in ua:
+        match = re.search(r"SM-A\d+", ua.upper())
         return f"Samsung Galaxy {match.group()}" if match else "Samsung Galaxy A Series"
-    if 'sm-s' in ua or 'galaxy s' in ua:
-        match = re.search(r'SM-S\d+', ua.upper())
+    if "sm-s" in ua or "galaxy s" in ua:
+        match = re.search(r"SM-S\d+", ua.upper())
         return f"Samsung Galaxy {match.group()}" if match else "Samsung Galaxy S Series"
-    if 'sm-z' in ua or 'galaxy z' in ua:
+    if "sm-z" in ua or "galaxy z" in ua:
         return "Samsung Galaxy Z Series"
-    if 'sm-n' in ua or 'galaxy note' in ua:
+    if "sm-n" in ua or "galaxy note" in ua:
         return "Samsung Galaxy Note"
-    if 'samsung' in ua:
+    if "samsung" in ua:
         return "Samsung Galaxy"
-    if 'poco x6 pro' in ua:
+    if "poco x6 pro" in ua:
         return "POCO X6 Pro"
-    if 'poco x7 pro' in ua:
+    if "poco x7 pro" in ua:
         return "POCO X7 Pro"
-    if 'poco f6' in ua:
+    if "poco f6" in ua:
         return "POCO F6"
-    if 'poco m6' in ua:
+    if "poco m6" in ua:
         return "POCO M6"
-    if 'poco' in ua:
+    if "poco" in ua:
         return "POCO Phone"
-    if 'redmi pad' in ua:
+    if "redmi pad" in ua:
         return "Redmi Pad SE"
-    if 'redmi note' in ua:
+    if "redmi note" in ua:
         return "Redmi Note"
-    if 'redmi' in ua:
+    if "redmi" in ua:
         return "Redmi Phone"
-    if 'xiaomi 13' in ua:
+    if "xiaomi 13" in ua:
         return "Xiaomi 13"
-    if 'xiaomi 12' in ua:
+    if "xiaomi 12" in ua:
         return "Xiaomi 12"
-    if 'xiaomi 14' in ua:
+    if "xiaomi 14" in ua:
         return "Xiaomi 14"
-    if 'xiaomi mix' in ua:
+    if "xiaomi mix" in ua:
         return "Xiaomi Mix"
-    if 'xiaomi' in ua:
+    if "xiaomi" in ua:
         return "Xiaomi Phone"
-    if 'oneplus' in ua:
-        match = re.search(r'oneplus\s?(\d+)', ua)
+    if "oneplus" in ua:
+        match = re.search(r"oneplus\s?(\d+)", ua)
         return f"OnePlus {match.group(1)}" if match else "OnePlus Phone"
-    if 'pixel' in ua:
-        match = re.search(r'pixel\s?(\d+)', ua)
+    if "pixel" in ua:
+        match = re.search(r"pixel\s?(\d+)", ua)
         return f"Google Pixel {match.group(1)}" if match else "Google Pixel"
-    if 'huawei' in ua:
+    if "huawei" in ua:
         return "Huawei Phone"
-    if 'honor' in ua:
+    if "honor" in ua:
         return "Honor Phone"
-    if 'iphone' in ua:
-        match = re.search(r'iphone(\d+,\d+)', ua)
+    if "iphone" in ua:
+        match = re.search(r"iphone(\d+,\d+)", ua)
         if match:
             model_map = {
                 "14,2": "iPhone 13 Pro", "14,3": "iPhone 13 Pro Max",
@@ -167,65 +195,69 @@ def get_device_model(user_agent: str) -> str:
             }
             return model_map.get(match.group(1), "iPhone")
         return "iPhone"
-    if 'ipad' in ua:
+    if "ipad" in ua:
         return "iPad"
-    if 'moto g' in ua:
+    if "moto g" in ua:
         return "Motorola Moto G"
-    if 'moto e' in ua:
+    if "moto e" in ua:
         return "Motorola Moto E"
-    if 'motorola' in ua:
+    if "motorola" in ua:
         return "Motorola Phone"
-    if 'windows' in ua:
+    if "windows" in ua:
         return "PC Windows"
-    if 'mac' in ua:
+    if "mac" in ua or "darwin" in ua:
         return "Mac"
-    if 'linux' in ua:
+    if "linux" in ua or "x11" in ua:
         return "PC Linux"
-    if 'android' in ua:
+    if "android" in ua:
         return "Dispositivo Android"
-    if 'ios' in ua:
+    if "ios" in ua:
         return "Dispositivo iOS"
 
-    return "Dispositivo Desconocido"
+    return "Navegador web"
 
 
 def get_device_brand(user_agent: str) -> str:
-    """Detecta marca del dispositivo."""
-    ua = user_agent.lower()
+    """Detecta marca del dispositivo o etiqueta de plataforma en web."""
+    ua = (user_agent or "").lower()
 
-    if 'samsung' in ua or 'sm-' in ua:
+    if "samsung" in ua or "sm-" in ua:
         return "Samsung"
-    if 'poco' in ua:
+    if "poco" in ua:
         return "POCO"
-    if 'xiaomi' in ua or 'redmi' in ua:
+    if "xiaomi" in ua or "redmi" in ua:
         return "Xiaomi"
-    if 'oneplus' in ua:
+    if "oneplus" in ua:
         return "OnePlus"
-    if 'google' in ua or 'pixel' in ua:
+    if "google" in ua or "pixel" in ua:
         return "Google"
-    if 'huawei' in ua:
+    if "huawei" in ua:
         return "Huawei"
-    if 'honor' in ua:
+    if "honor" in ua:
         return "Honor"
-    if 'iphone' in ua or 'ipad' in ua or 'macbook' in ua or 'mac' in ua:
+    if "iphone" in ua or "ipad" in ua or "macbook" in ua or "mac" in ua or "darwin" in ua:
         return "Apple"
-    if 'lenovo' in ua or 'thinkpad' in ua:
+    if "lenovo" in ua or "thinkpad" in ua:
         return "Lenovo"
-    if 'dell' in ua:
+    if "dell" in ua:
         return "Dell"
-    if 'hp' in ua or 'elitebook' in ua or 'spectre' in ua:
+    if "hp" in ua or "elitebook" in ua or "spectre" in ua:
         return "HP"
-    if 'asus' in ua:
+    if "asus" in ua:
         return "ASUS"
-    if 'microsoft' in ua or 'surface' in ua:
+    if "microsoft" in ua or "surface" in ua:
         return "Microsoft"
-    if 'motorola' in ua or 'moto' in ua:
+    if "motorola" in ua or "moto" in ua:
         return "Motorola"
-    if 'nokia' in ua:
+    if "nokia" in ua:
         return "Nokia"
-    if 'sony' in ua:
+    if "sony" in ua:
         return "Sony"
-    return "Desconocido"
+    if "windows" in ua or "win64" in ua or "wow64" in ua:
+        return "Windows"
+    if "linux" in ua or "x11" in ua:
+        return "Linux"
+    return "Web"
 
 
 def get_device_fingerprint(user_agent: str) -> str:
@@ -235,7 +267,7 @@ def get_device_fingerprint(user_agent: str) -> str:
 
     if HAS_USER_AGENTS:
         ua = parse(user_agent)
-        os_family = ua.os.family if ua.os else "Unknown"
+        os_family = ua.os.family if ua.os else "Web"
         if ua.is_tablet:
             device_family = "Tablet"
         elif ua.is_mobile:
@@ -243,7 +275,7 @@ def get_device_fingerprint(user_agent: str) -> str:
         elif ua.is_pc:
             device_family = "Desktop"
         else:
-            device_family = "Unknown"
+            device_family = "Web"
     else:
         device_family = get_device_type(user_agent)
         os_family = get_os(user_agent)
@@ -263,7 +295,7 @@ def get_client_ip(request: Request) -> str:
 
 
 def get_client_info(request: Request) -> dict:
-    """Información completa del cliente priorizando cabeceras nativas de Flutter."""
+    """Información completa del cliente priorizando cabeceras de app/web y Client Hints."""
     user_agent = request.headers.get("user-agent", "")
 
     if HAS_USER_AGENTS:
@@ -276,8 +308,8 @@ def get_client_info(request: Request) -> dict:
             device_type = "Desktop"
         else:
             device_type = get_device_type(user_agent)
-        browser = ua.browser.family if ua.browser else "Unknown"
-        os_name = ua.os.family if ua.os else "Unknown"
+        browser = ua.browser.family if ua.browser else "Navegador web"
+        os_name = ua.os.family if ua.os else "Web"
     else:
         device_type = get_device_type(user_agent)
         browser = get_browser(user_agent)
@@ -289,13 +321,16 @@ def get_client_info(request: Request) -> dict:
     header_os_version = _clean_header(request, "x-os-version")
     header_app_version = _clean_header(request, "x-app-version")
 
-    device_brand = header_brand or get_device_brand(user_agent)
-    device_model = header_model or get_device_model(user_agent)
-    os_final = header_os or os_name
+    hint_platform = _clean_client_hint_platform(request)
+    hint_model = _clean_header(request, "sec-ch-ua-model")
+
+    device_brand = header_brand or hint_platform or get_device_brand(user_agent)
+    device_model = header_model or hint_model or get_device_model(user_agent)
+    os_final = header_os or hint_platform or os_name
 
     if header_model and "pad" in header_model.lower():
         device_type = "Tablet"
-    elif header_model and device_type == "Unknown":
+    elif header_model and device_type == "Web":
         device_type = "Mobile"
 
     ip_address = get_client_ip(request)
@@ -305,8 +340,8 @@ def get_client_info(request: Request) -> dict:
             device_name = f"{header_brand} {header_model} (Flutter App)"
         else:
             device_name = f"{header_model} (Flutter App)"
-    elif device_model != "Dispositivo Desconocido":
-        if device_brand != "Desconocido" and device_brand.lower() not in device_model.lower():
+    elif device_model != "Navegador web":
+        if device_brand != "Web" and device_brand.lower() not in device_model.lower():
             device_name = f"{device_brand} {device_model} ({browser})"
         else:
             device_name = f"{device_model} ({browser})"
@@ -315,7 +350,7 @@ def get_client_info(request: Request) -> dict:
 
     device_fingerprint = (
         f"{device_brand}|{device_model}|{os_final}|{device_type}"
-        if (header_brand or header_model)
+        if (header_brand or header_model or hint_platform or hint_model)
         else get_device_fingerprint(user_agent)
     )
 

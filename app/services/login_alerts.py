@@ -23,6 +23,8 @@ _BRAND_ALIASES: dict[str, str] = {
     "motorola": "Motorola",
     "moto": "Motorola",
     "apple": "Apple",
+    "macos": "Apple",
+    "ios": "Apple",
     "huawei": "Huawei",
     "honor": "Honor",
     "google": "Google",
@@ -37,6 +39,9 @@ _BRAND_ALIASES: dict[str, str] = {
     "hp": "HP",
     "dell": "Dell",
     "microsoft": "Microsoft",
+    "windows": "Windows",
+    "linux": "Linux",
+    "web": "Web",
 }
 
 _MODEL_ALIASES: dict[str, tuple[str, str]] = {
@@ -61,6 +66,10 @@ _BRAND_EMAIL_STYLES: dict[str, tuple[str, str]] = {
     "nokia": ("#124191", "#FFFFFF"),
     "google": ("#4285F4", "#FFFFFF"),
     "apple": ("#111827", "#FFFFFF"),
+    "windows": ("#0078D4", "#FFFFFF"),
+    "microsoft": ("#0078D4", "#FFFFFF"),
+    "linux": ("#334155", "#FFFFFF"),
+    "web": ("#475569", "#FFFFFF"),
 }
 
 
@@ -72,9 +81,29 @@ def _get_supabase_admin():
 
 def _clean_optional(value: str | None) -> str:
     cleaned = (value or "").strip()
-    if not cleaned or cleaned.lower() in ("unknown", "null", "none", "other"):
+    if not cleaned or cleaned.lower() in (
+        "unknown",
+        "null",
+        "none",
+        "other",
+        "desconocido",
+        "desconocida",
+        "no especificada",
+        "no especificado",
+    ):
         return ""
     return cleaned
+
+
+def _infer_web_brand(model_lower: str, os_lower: str, ua_lower: str) -> str:
+    combined = f"{model_lower} {os_lower} {ua_lower}"
+    if any(token in combined for token in ("mac", "darwin", "iphone", "ipad", "ios")):
+        return "Apple"
+    if any(token in combined for token in ("windows", "win64", "win32", "wow64")):
+        return "Windows"
+    if any(token in combined for token in ("linux", "x11", "ubuntu", "debian", "fedora")):
+        return "Linux"
+    return "Web"
 
 
 def _normalize_brand_and_model(
@@ -83,19 +112,28 @@ def _normalize_brand_and_model(
     device_model: str | None,
     fallback_label: str,
     user_agent: str,
+    os_name: str | None = None,
 ) -> tuple[str, str]:
     raw_brand = _clean_optional(device_brand)
     raw_model = _clean_optional(device_model)
     fallback = _clean_optional(fallback_label)
     ua_lower = (user_agent or "").lower()
+    os_lower = _clean_optional(os_name).lower()
 
     model_key = raw_model.lower()
     if model_key in _MODEL_ALIASES:
         return _MODEL_ALIASES[model_key]
 
     model = raw_model
-    if not model and fallback and fallback.lower() != "dispositivo":
+    if not model and fallback and fallback.lower() not in ("dispositivo", "dispositivo desconocido"):
         model = fallback
+
+    model = re.sub(
+        r"^(no especificada|no especificado|desconocido|desconocida)\s+",
+        "",
+        model,
+        flags=re.IGNORECASE,
+    ).strip()
 
     brand_key = raw_brand.lower()
     brand = _BRAND_ALIASES.get(brand_key, raw_brand)
@@ -107,6 +145,8 @@ def _normalize_brand_and_model(
         brand = "Xiaomi"
     elif not brand:
         for token, canonical in _BRAND_ALIASES.items():
+            if token in ("windows", "linux", "web", "macos", "ios"):
+                continue
             if re.search(rf"\b{re.escape(token)}\b", model_lower) or re.search(
                 rf"\b{re.escape(token)}\b", ua_lower
             ):
@@ -117,9 +157,9 @@ def _normalize_brand_and_model(
         model = model[len(brand) + 1 :].strip()
 
     if not model:
-        model = (user_agent or "Dispositivo desconocido").strip()[:80]
+        model = (user_agent or "Navegador web").strip()[:80]
     if not brand:
-        brand = "No especificada"
+        brand = _infer_web_brand(model.lower(), os_lower, ua_lower)
 
     return brand, model
 
@@ -171,7 +211,7 @@ def _build_device_label(*, device_brand: str, device_model: str) -> str:
         if model.lower().startswith(brand.lower()):
             return model
         return f"{brand} {model}"
-    return model or brand or "Dispositivo desconocido"
+    return model or brand or "Navegador web"
 
 
 def _format_system_label(os_name: str | None, os_version: str | None) -> str:
@@ -365,6 +405,7 @@ def record_login_and_maybe_alert_sync(
             device_model=device_model,
             fallback_label=device_label,
             user_agent=user_agent,
+            os_name=os_name,
         )
         resolved_device_label = _build_device_label(
             device_brand=normalized_brand,

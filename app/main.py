@@ -2,7 +2,13 @@
 """
 Punto de entrada de la API.
 
-Versión: 3.6.4 (Alertas de login con email en historial, OTP endurecido y metadatos de dispositivo)
+Versión: 3.6.5 (Normalización de alertas de login y soporte web/Client Hints)
+
+Cambios v3.6.5:
+- ✅ Limpieza de plantillas de correo (sin fila "Dispositivo" ni imágenes rotas)
+- ✅ Fallback de plataforma/marca para web (Windows, Apple, Linux, Web) en login_alerts.py
+- ✅ Lectura de cabeceras X-Device-* y Client Hints (Sec-CH-UA-*) en session_manager.py
+- ✅ Actualización de latest_app_version en /version a 2.7.0
 
 Cambios v3.6.4:
 - ✅ Agrupación explícita de rutas two_factor en logs de arranque
@@ -88,7 +94,7 @@ logger.propagate = False
 # ============================================
 # CONFIGURACIÓN DE LA APLICACIÓN
 # ============================================
-API_VERSION = "3.6.4"
+API_VERSION = "3.6.5"
 
 
 @asynccontextmanager
@@ -339,7 +345,7 @@ async def get_version():
     return {
         "api_version": API_VERSION,
         "min_app_version": "1.0.0",
-        "latest_app_version": "1.0.0",
+        "latest_app_version": "2.7.0",
         "force_update": False,
         "update_url": None,
     }
