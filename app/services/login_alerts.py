@@ -311,24 +311,30 @@ def _format_auth_method(auth_method: str) -> str:
     return labels.get((auth_method or "").strip().lower(), auth_method or "Desconocido")
 
 
-def _build_brand_badge_html(device_brand: str) -> str:
-    key = device_brand.strip().lower()
+def _build_pill_html(label: str, style_key: str | None = None) -> str:
+    key = (style_key or label).strip().lower()
+    if key in ("macos", "mac os x", "ios"):
+        key = "apple"
     style = _BRAND_EMAIL_STYLES.get(key)
-    safe_brand = escape(device_brand)
+    safe_label = escape(label)
 
     if style:
         bg, fg = style
         return (
             f'<span style="display:inline-block;background:{bg};color:{fg};'
             f'padding:2px 9px;border-radius:999px;font-size:12px;font-weight:700;">'
-            f"{safe_brand}</span>"
+            f"{safe_label}</span>"
         )
 
     return (
         f'<span style="display:inline-block;background:#E5E7EB;color:#111827;'
         f'padding:2px 9px;border-radius:999px;font-size:12px;font-weight:700;">'
-        f"{safe_brand}</span>"
+        f"{safe_label}</span>"
     )
+
+
+def _build_brand_badge_html(device_brand: str) -> str:
+    return _build_pill_html(device_brand, device_brand)
 
 
 def _send_alert_email_sendgrid_sync(
@@ -365,11 +371,10 @@ def _send_alert_email_sendgrid_sync(
     safe_name = escape(user_name)
     safe_email = escape(to_email)
     safe_method = escape(_format_auth_method(auth_method))
-    brand_badge = _build_brand_badge_html(device_brand)
     safe_model = escape(device_model)
     safe_ip = escape(ip_address)
     safe_occurred_at = escape(occurred_at)
-    system_label = _format_system_label(os_name, os_version)
+
     web_login = _is_web_login(
         is_web=is_web,
         browser=browser,
@@ -378,6 +383,13 @@ def _send_alert_email_sendgrid_sync(
         user_agent=user_agent,
     )
     browser_label = _normalize_browser_name(browser, user_agent)
+    system_label = _format_system_label(os_name, os_version)
+    if not system_label and web_login:
+        system_label = _infer_web_brand(
+            device_model.lower(),
+            "",
+            (user_agent or "").lower(),
+        )
 
     status_text = (
         "Nuevo dispositivo detectado"
@@ -385,11 +397,23 @@ def _send_alert_email_sendgrid_sync(
         else "Alerta activada por configuración de cada inicio de sesión"
     )
 
-    extra_rows = ""
-    if system_label:
-        extra_rows += f"<li><strong>Sistema:</strong> {escape(system_label)}</li>"
     if web_login:
-        extra_rows += f"<li><strong>Navegador:</strong> {escape(browser_label)}</li>"
+        os_badge = _build_pill_html(system_label or "Web", os_name or system_label)
+        identity_rows = (
+            f"<li><strong>S.O:</strong> {os_badge}</li>"
+            f"<li><strong>Modelo:</strong> {safe_model}</li>"
+            f"<li><strong>Navegador:</strong> {escape(browser_label)}</li>"
+        )
+    else:
+        brand_badge = _build_brand_badge_html(device_brand)
+        identity_rows = (
+            f"<li><strong>Marca:</strong> {brand_badge}</li>"
+            f"<li><strong>Modelo:</strong> {safe_model}</li>"
+        )
+        if system_label:
+            identity_rows += f"<li><strong>Sistema:</strong> {escape(system_label)}</li>"
+
+    extra_rows = ""
     if _clean_optional(app_version):
         extra_rows += f"<li><strong>App:</strong> {escape(app_version.strip())}</li>"
 
@@ -403,8 +427,7 @@ def _send_alert_email_sendgrid_sync(
         <p style="margin: 0 0 8px;"><strong>Motivo:</strong> {status_text}</p>
         <ul style="margin: 0; padding-left: 18px;">
           <li><strong>Método:</strong> {safe_method}</li>
-          <li><strong>Marca:</strong> {brand_badge}</li>
-          <li><strong>Modelo:</strong> {safe_model}</li>
+          {identity_rows}
           {extra_rows}
           <li><strong>Dirección IP:</strong> {safe_ip}</li>
           <li><strong>Fecha (UTC):</strong> {safe_occurred_at}</li>
