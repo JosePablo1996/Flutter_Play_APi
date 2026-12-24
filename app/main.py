@@ -2,7 +2,13 @@
 """
 Punto de entrada de la API.
 
-Versión: 3.6.7 (Eliminación definitiva de cuenta y alineación de Zona de Peligro)
+Versión: 3.6.8 (Validación estricta de sesiones activas y política de sesión única)
+
+Cambios v3.6.8:
+- ✅ Actualización de versión de la API a 3.6.8
+- ✅ Validación de sesión activa en user_sessions dentro de dependencies.py y auth_utils.py (HTTP 401 SESSION_REVOKED)
+- ✅ Revocación de refresh_tokens previos al iniciar sesión en un nuevo dispositivo (session_manager.py)
+- ✅ Estandarización de motivos (revoked_all, concurrent_login, timeout, not_found) en sessions.py
 
 Cambios v3.6.7:
 - ✅ Actualización de versión de la API a 3.6.7
@@ -102,7 +108,7 @@ logger.propagate = False
 # ============================================
 # CONFIGURACIÓN DE LA APLICACIÓN
 # ============================================
-API_VERSION = "3.6.7"
+API_VERSION = "3.6.8"
 
 
 @asynccontextmanager

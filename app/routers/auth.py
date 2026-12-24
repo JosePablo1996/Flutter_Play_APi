@@ -2,13 +2,10 @@
 """
 Router de autenticación.
 
-Cambios v3.6.10:
-- ✅ En DELETE /account, valida la contraseña directo contra GoTrue REST (httpx) para evitar 'NoneType' set_auth.
-
-Cambios v3.6.9:
-- ✅ Log detallado en DELETE /account cuando falla sign_in_with_password para diagnosticar en Render.
-
 Cambios v3.6.8:
+- ✅ Sincronización de versión con la API v3.6.8 (validación estricta de sesiones activas y política de sesión única).
+- ✅ Revocación de refresh_tokens previos al iniciar sesión en un nuevo dispositivo (session_manager.py).
+- ✅ Estandarización de motivos (revoked_all, concurrent_login, timeout, not_found) en sessions.py.
 - ✅ En DELETE /account, la contraseña incorrecta devuelve 400 para no disparar cierre de sesión por token expirado.
 
 Cambios v3.6.7:

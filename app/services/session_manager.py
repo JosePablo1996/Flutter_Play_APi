@@ -10,6 +10,7 @@ from typing import Optional
 
 from fastapi import Request
 
+from ..auth import revoke_all_user_refresh_tokens
 from ..database import get_supabase_admin
 from ..utils.datetime_utils import utcnow
 from ..utils.session_utils import revoke_all_user_sessions
@@ -402,7 +403,7 @@ async def create_user_session(
     session_token: Optional[str] = None,
     reason: str = "new_login",
 ) -> Optional[dict]:
-    """Crea una nueva sesión revocando las anteriores (Single Session)."""
+    """Crea una nueva sesión revocando las anteriores y sus refresh tokens (Single Session)."""
     try:
         supabase_admin = get_supabase_admin()
         client_info = get_client_info(request)
@@ -410,20 +411,32 @@ async def create_user_session(
         if not session_token:
             session_token = secrets.token_urlsafe(64)
 
+        revoke_reason = (
+            "concurrent_login"
+            if reason in ("new_login", "biometric_login", "2fa_login", "2fa_backup_code", "passkey_login")
+            else reason
+        )
+
         revoked_count = await revoke_all_user_sessions(
             user_id=user_id,
             except_token=None,
-            reason=reason,
+            reason=revoke_reason,
         )
-        if revoked_count > 0:
-            print(f"✅ [CREATE_SESSION] {revoked_count} sesiones revocadas")
+        revoked_refresh_count = revoke_all_user_refresh_tokens(user_id)
+
+        if revoked_count > 0 or revoked_refresh_count > 0:
+            print(
+                f"✅ [CREATE_SESSION] {revoked_count} sesiones y "
+                f"{revoked_refresh_count} refresh tokens revocados ({revoke_reason})"
+            )
             await log_activity(
                 user_id=user_id,
                 action=f"sessions_revoked_on_{reason}",
                 details={
                     "revoked_count": revoked_count,
+                    "revoked_refresh_count": revoked_refresh_count,
                     "new_device": client_info["device_name"],
-                    "reason": "single_session",
+                    "reason": revoke_reason,
                 },
                 ip_address=client_info["ip_address"],
                 user_agent=client_info["user_agent"],
