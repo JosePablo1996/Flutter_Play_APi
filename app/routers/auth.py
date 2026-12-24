@@ -4,6 +4,8 @@ Router de autenticación.
 
 Cambios v3.6.8:
 - ✅ Sincronización de versión con la API v3.6.8 (validación estricta de sesiones activas y política de sesión única).
+- ✅ get_current_user ahora valida vigencia de sesión en user_sessions vía dependencies.get_current_user.
+- ✅ Logs de diagnóstico en /biometric/login cuando falla la validación o rotación de la credencial biométrica.
 - ✅ Revocación de refresh_tokens previos al iniciar sesión en un nuevo dispositivo (session_manager.py).
 - ✅ Estandarización de motivos (revoked_all, concurrent_login, timeout, not_found) en sessions.py.
 - ✅ En DELETE /account, la contraseña incorrecta devuelve 400 para no disparar cierre de sesión por token expirado.
@@ -45,7 +47,6 @@ from fastapi import (
     Response,
     status,
 )
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import httpx
 from pydantic import BaseModel
 from supabase import Client, create_client
@@ -63,6 +64,7 @@ from ..auth import (
     store_refresh_token,
     verify_refresh_token,
 )
+from ..dependencies import get_current_user as _validate_and_get_current_user
 from ..extensions import limiter
 from ..models import (
     ChangePasswordRequest,
@@ -109,9 +111,9 @@ PASSWORD_HISTORY_NOTICE = (
 )
 
 router = APIRouter(prefix="/auth", tags=["Autenticación"])
-security = HTTPBearer()
 
-# Aliases exportados para compatibilidad con otros routers (ej. two_factor.py)
+# Exportaciones para compatibilidad con otros routers (ej. two_factor.py)
+get_current_user = _validate_and_get_current_user
 otp_storage = otp_store
 two_factor_tokens = tfa_store
 
@@ -255,23 +257,6 @@ def _schedule_login_alert(
 
 
 schedule_login_alert = _schedule_login_alert
-
-
-# ============================================
-# OBTENER USUARIO ACTUAL
-# ============================================
-
-def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    """Dependencia local de autenticación JWT."""
-    token = credentials.credentials
-    payload = decode_access_token(token)
-    if payload is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token inválido o expirado",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    return payload
 
 
 # ============================================
@@ -844,6 +829,7 @@ async def login_with_biometric(
     """Inicia sesión usando una credencial biométrica persistente (sobrevive a logout)."""
     raw_token = (body.biometric_token or "").strip()
     if not raw_token:
+        print("⚠️ [BIOMETRIC-LOGIN] Token biométrico vacío o faltante")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Credencial biométrica faltante",
@@ -862,6 +848,10 @@ async def login_with_biometric(
     )
 
     if not cred_res.data:
+        print(
+            f"⚠️ [BIOMETRIC-LOGIN] Hash no encontrado o inactivo "
+            f"(device={client_info['device_name']}, ip={client_info['ip_address']})"
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Credencial biométrica inválida o revocada. Actívala nuevamente en Configuración.",
@@ -878,6 +868,7 @@ async def login_with_biometric(
         .execute()
     )
     if not profile_res.data:
+        print(f"⚠️ [BIOMETRIC-LOGIN] Perfil no encontrado para user_id={user_id}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Usuario no encontrado",
@@ -907,6 +898,7 @@ async def login_with_biometric(
         .execute()
     )
     if not updated_cred.data:
+        print(f"⚠️ [BIOMETRIC-LOGIN] Falló rotación de credencial id={cred_id} para {email}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Credencial biométrica inválida o revocada. Actívala nuevamente en Configuración.",
@@ -1639,7 +1631,7 @@ async def delete_account(
         ("expenses", "user_id"),
         ("categories", "user_id"),
         ("budgets", "user_id"),
-        ("goals", "user_id"),
+        ("saving_goals", "user_id"),
         ("profiles", "id"),
     ):
         try:
