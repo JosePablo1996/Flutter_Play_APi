@@ -2,6 +2,12 @@
 """
 Router de autenticación.
 
+Cambios v3.6.10:
+- ✅ En DELETE /account, valida la contraseña directo contra GoTrue REST (httpx) para evitar 'NoneType' set_auth.
+
+Cambios v3.6.9:
+- ✅ Log detallado en DELETE /account cuando falla sign_in_with_password para diagnosticar en Render.
+
 Cambios v3.6.8:
 - ✅ En DELETE /account, la contraseña incorrecta devuelve 400 para no disparar cierre de sesión por token expirado.
 
@@ -1558,18 +1564,42 @@ async def delete_account(
 
     supabase_admin = _get_supabase_admin()
 
-    # Si el usuario envió contraseña, validar contra Supabase Auth antes de borrar
+    # Validar contraseña directo contra GoTrue REST para evitar el bug 'NoneType' set_auth del SDK
     provided_password = (body.password or "").strip() if body else ""
     if provided_password and email:
-        try:
-            supabase_anon = _get_supabase_anon()
-            supabase_anon.auth.sign_in_with_password(
-                {"email": email, "password": provided_password}
+        if not SUPABASE_URL or not SUPABASE_ANON_KEY:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Configuración pública de Supabase incompleta en el servidor",
             )
-        except Exception:
+        verify_url = f"{SUPABASE_URL}/auth/v1/token?grant_type=password"
+        verify_headers = {
+            "apikey": SUPABASE_ANON_KEY,
+            "Content-Type": "application/json",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as http_client:
+                verify_resp = await http_client.post(
+                    verify_url,
+                    headers=verify_headers,
+                    json={"email": email, "password": provided_password},
+                )
+            if verify_resp.status_code != 200:
+                print(
+                    f"⚠️ [DELETE_ACCOUNT] Credenciales inválidas para {email}: "
+                    f"HTTP {verify_resp.status_code}"
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Contraseña actual incorrecta.",
+                )
+        except HTTPException:
+            raise
+        except Exception as e:
+            print(f"⚠️ [DELETE_ACCOUNT] Error verificando contraseña para {email}: {e}")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Contraseña actual incorrecta",
+                detail="No se pudo verificar la contraseña actual con el proveedor de autenticación.",
             )
 
     sessions_revoked = await revoke_all_user_sessions(
