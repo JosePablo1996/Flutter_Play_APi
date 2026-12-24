@@ -321,7 +321,6 @@ def get_client_info(request: Request) -> dict:
         browser = get_browser(user_agent)
         os_name = get_os(user_agent)
 
-    # Priorizar cabecera explícita del frontend web (útil para Brave) y Client Hints
     header_browser = _clean_header(request, "x-client-browser")
     hint_brands = (_clean_header(request, "sec-ch-ua") or "").lower()
     if header_browser:
@@ -474,8 +473,56 @@ async def create_user_session(
         return None
 
 
+async def revoke_all_sessions_for_user(
+    user_id: str,
+    current_token: Optional[str] = None,
+    include_current: bool = False,
+    reason: str = "user_revoked_all",
+) -> int:
+    """Revoca todas las sesiones del usuario (opcionalmente incluyendo la actual)."""
+    except_token = None if include_current else current_token
+    return await revoke_all_user_sessions(
+        user_id=user_id,
+        except_token=except_token,
+        reason=reason,
+    )
+
+
+async def purge_user_session_history(
+    user_id: str,
+    include_login_history: bool = True,
+) -> dict:
+    """Elimina registros de sesiones previas y, si se solicita, el historial de logins."""
+    supabase_admin = get_supabase_admin()
+    deleted_sessions = 0
+    deleted_logins = 0
+
+    sessions_res = (
+        supabase_admin.table("user_sessions")
+        .delete()
+        .eq("user_id", user_id)
+        .execute()
+    )
+    deleted_sessions = len(sessions_res.data or [])
+
+    if include_login_history:
+        logins_res = (
+            supabase_admin.table("login_history")
+            .delete()
+            .eq("user_id", user_id)
+            .execute()
+        )
+        deleted_logins = len(logins_res.data or [])
+
+    return {
+        "deleted_sessions": deleted_sessions,
+        "deleted_login_history": deleted_logins,
+    }
+
+
 print("✅ [session_manager.py] Módulo cargado")
 print("   - get_client_info()")
 print("   - get_device_model(), get_device_brand(), get_device_fingerprint()")
 print("   - create_user_session()")
+print("   - revoke_all_sessions_for_user(), purge_user_session_history()")
 print(f"   - user_agents disponible: {HAS_USER_AGENTS}")

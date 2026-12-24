@@ -2,21 +2,17 @@
 """
 Router de Sesiones.
 
+Cambios v3.2.6:
+- ✅ Soporta `include_current` y `clear_history` en POST /sessions/revoke-all
+- ✅ Agrega POST /sessions/revoke-current para cerrar manualmente la sesión actual
+- ✅ Agrega DELETE /sessions/history para limpiar historial de sesiones/logins
+
 Cambios v3.2.5:
 - ✅ /security-stats consulta también `biometric_credentials` activas para `has_passkey`
 - ✅ Puntaje de seguridad considera credenciales biométricas activas (tope 100)
-
-Cambios v3.2.4 (Script #2.4 bloque 2):
-- ✅ Helpers migrados a services/activity_logger.py + services/session_manager.py
-- ✅ Eliminadas ~350 líneas duplicadas (detector de dispositivos y logs)
-- ✅ Cero cambios de contrato (endpoints y responses idénticos)
-- ✅ Utiliza parse_iso_datetime para manejo robusto de fechas
-
-Cambios previos:
-- v3.1.3: Fix de parseo de fechas ISO
 """
 
-from fastapi import APIRouter, HTTPException, status, Depends, Request
+from fastapi import APIRouter, HTTPException, status, Depends, Request, Query
 from datetime import datetime
 from typing import List, Optional
 from pydantic import BaseModel
@@ -29,6 +25,8 @@ from ..services.activity_logger import (
 from ..services.session_manager import (
     get_client_info,
     create_user_session,
+    revoke_all_sessions_for_user,
+    purge_user_session_history,
 )
 from ..utils.datetime_utils import parse_iso_datetime, utcnow
 
@@ -36,7 +34,6 @@ from ..utils.session_utils import (
     update_session_activity,
     check_session_timeout,
     revoke_session,
-    revoke_all_user_sessions,
     revoke_expired_session,
     get_active_sessions,
     get_session_config,
@@ -120,6 +117,22 @@ class ActiveSessionResponse(BaseModel):
     last_activity: datetime
     created_at: datetime
 
+class RevokeAllRequest(BaseModel):
+    include_current: bool = False
+    clear_history: bool = False
+
+
+# ============================================
+# HELPERS
+# ============================================
+
+def _extract_bearer_token(request: Request) -> Optional[str]:
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.startswith("Bearer "):
+        token = auth_header.replace("Bearer ", "", 1).strip()
+        return token or None
+    return None
+
 
 # ============================================
 # ENDPOINTS DE SESIONES
@@ -133,11 +146,7 @@ async def get_sessions(request: Request, current_user: dict = Depends(get_curren
 
     print(f"🔍 [GET_SESSIONS] Usuario: {email} (ID: {user_id})")
 
-    auth_header = request.headers.get("authorization", "")
-    current_token = None
-    if auth_header.startswith("Bearer "):
-        current_token = auth_header.replace("Bearer ", "")
-
+    current_token = _extract_bearer_token(request)
     supabase = get_supabase_admin()
 
     try:
@@ -196,10 +205,7 @@ async def get_active_sessions_endpoint(
 
     print(f"🔍 [ACTIVE_SESSIONS] Usuario: {email} (ID: {user_id})")
 
-    auth_header = request.headers.get("authorization", "")
-    current_token = None
-    if auth_header.startswith("Bearer "):
-        current_token = auth_header.replace("Bearer ", "")
+    current_token = _extract_bearer_token(request)
 
     try:
         active_sessions = await get_active_sessions(user_id)
@@ -294,34 +300,103 @@ async def revoke_specific_session(
     return {"message": "Sesión revocada correctamente", "session_id": session_id}
 
 
-@router.post("/revoke-all")
-async def revoke_all_sessions(
+@router.post("/revoke-current")
+async def revoke_current_session(
     request: Request,
     current_user: dict = Depends(get_current_user),
 ):
-    """Revocar todas las sesiones EXCEPTO la actual."""
+    """Revocar la sesión asociada al token actual."""
     user_id = current_user.get("sub") or current_user.get("id")
     email = current_user.get("email")
     client_info = get_client_info(request)
+    current_token = _extract_bearer_token(request)
 
-    auth_header = request.headers.get("authorization", "")
-    current_token = None
-    if auth_header.startswith("Bearer "):
-        current_token = auth_header.replace("Bearer ", "")
+    if not current_token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No se pudo identificar la sesión actual",
+        )
 
-    print(f"🔒 [REVOKE_ALL] {email}")
+    supabase = get_supabase_admin()
+    rows = (
+        supabase.table("user_sessions")
+        .select("id")
+        .eq("user_id", user_id)
+        .eq("session_token", current_token)
+        .limit(1)
+        .execute()
+    )
 
-    revoked_count = await revoke_all_user_sessions(
+    session_id = rows.data[0]["id"] if rows.data else None
+    if not session_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Sesión actual no encontrada",
+        )
+
+    success = await revoke_session(session_id, user_id)
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No se pudo revocar la sesión actual",
+        )
+
+    await log_activity(
         user_id=user_id,
-        except_token=current_token,
+        action="current_session_revoked",
+        details={"session_id": session_id, "device": client_info["device_name"]},
+        ip_address=client_info["ip_address"],
+        user_agent=client_info["user_agent"],
+    )
+
+    print(f"🔒 [REVOKE_CURRENT] {email} → {session_id}")
+    return {"message": "Sesión actual revocada correctamente", "session_id": session_id}
+
+
+@router.post("/revoke-all")
+async def revoke_all_sessions(
+    request: Request,
+    include_current: bool = Query(default=False),
+    clear_history: bool = Query(default=False),
+    payload: Optional[RevokeAllRequest] = None,
+    current_user: dict = Depends(get_current_user),
+):
+    """Revocar todas las sesiones (por defecto excepto la actual; opcionalmente incluye la actual y limpia historial)."""
+    user_id = current_user.get("sub") or current_user.get("id")
+    email = current_user.get("email")
+    client_info = get_client_info(request)
+    current_token = _extract_bearer_token(request)
+
+    effective_include_current = include_current or bool(payload and payload.include_current)
+    effective_clear_history = clear_history or bool(payload and payload.clear_history)
+
+    print(
+        f"🔒 [REVOKE_ALL] {email} (include_current={effective_include_current}, "
+        f"clear_history={effective_clear_history})"
+    )
+
+    revoked_count = await revoke_all_sessions_for_user(
+        user_id=user_id,
+        current_token=current_token,
+        include_current=effective_include_current,
         reason="user_revoked_all",
     )
+
+    purged = None
+    if effective_clear_history:
+        purged = await purge_user_session_history(
+            user_id=user_id,
+            include_login_history=True,
+        )
 
     await log_activity(
         user_id=user_id,
         action="all_sessions_revoked",
         details={
             "revoked_count": revoked_count,
+            "include_current": effective_include_current,
+            "clear_history": effective_clear_history,
+            "purged": purged,
             "current_device": client_info["device_name"],
         },
         ip_address=client_info["ip_address"],
@@ -329,8 +404,36 @@ async def revoke_all_sessions(
     )
 
     return {
-        "message": f"Se cerraron {revoked_count} sesiones en otros dispositivos",
+        "message": (
+            f"Se cerraron {revoked_count} sesiones"
+            if effective_include_current
+            else f"Se cerraron {revoked_count} sesiones en otros dispositivos"
+        ),
         "revoked_count": revoked_count,
+        "include_current": effective_include_current,
+        "history_cleared": purged,
+    }
+
+
+@router.delete("/history")
+async def clear_session_history(
+    include_login_history: bool = Query(default=True),
+    current_user: dict = Depends(get_current_user),
+):
+    """Eliminar registros de sesiones previas y, opcionalmente, el historial de inicios de sesión."""
+    user_id = current_user.get("sub") or current_user.get("id")
+    email = current_user.get("email")
+
+    print(f"🗑️ [CLEAR_HISTORY] {email} (include_login_history={include_login_history})")
+
+    purged = await purge_user_session_history(
+        user_id=user_id,
+        include_login_history=include_login_history,
+    )
+
+    return {
+        "message": "Historial de sesiones eliminado correctamente",
+        "deleted": purged,
     }
 
 
@@ -341,11 +444,7 @@ async def update_activity_endpoint(
 ):
     """Actualizar la última actividad de la sesión actual."""
     user_id = current_user.get("sub") or current_user.get("id")
-
-    auth_header = request.headers.get("authorization", "")
-    current_token = None
-    if auth_header.startswith("Bearer "):
-        current_token = auth_header.replace("Bearer ", "")
+    current_token = _extract_bearer_token(request)
 
     if not current_token:
         raise HTTPException(
@@ -375,11 +474,7 @@ async def check_timeout_endpoint(
     """Verificar si la sesión actual ha expirado por inactividad."""
     user_id = current_user.get("sub") or current_user.get("id")
     email = current_user.get("email")
-
-    auth_header = request.headers.get("authorization", "")
-    current_token = None
-    if auth_header.startswith("Bearer "):
-        current_token = auth_header.replace("Bearer ", "")
+    current_token = _extract_bearer_token(request)
 
     if not current_token:
         return TimeoutCheckResponse(
@@ -423,11 +518,7 @@ async def extend_session_endpoint(
     """Extender la sesión actual."""
     user_id = current_user.get("sub") or current_user.get("id")
     email = current_user.get("email")
-
-    auth_header = request.headers.get("authorization", "")
-    current_token = None
-    if auth_header.startswith("Bearer "):
-        current_token = auth_header.replace("Bearer ", "")
+    current_token = _extract_bearer_token(request)
 
     if not current_token:
         raise HTTPException(
@@ -628,14 +719,12 @@ async def get_security_stats(current_user: dict = Depends(get_current_user)):
     supabase = get_supabase_admin()
 
     try:
-        # Contar logins totales
         login_count = supabase.table("login_history")\
             .select("id", count="exact")\
             .eq("user_id", user_id)\
             .execute()
         total_logins = login_count.count if hasattr(login_count, 'count') else 0
 
-        # Dispositivos únicos
         devices = supabase.table("login_history")\
             .select("device_type, os")\
             .eq("user_id", user_id)\
@@ -649,7 +738,6 @@ async def get_security_stats(current_user: dict = Depends(get_current_user)):
             unique_device_keys.add(key)
         unique_devices = len(unique_device_keys)
 
-        # Último login
         last_login_data = supabase.table("login_history")\
             .select("*")\
             .eq("user_id", user_id)\
@@ -673,7 +761,6 @@ async def get_security_stats(current_user: dict = Depends(get_current_user)):
                 "ip": last_login_item.get("ip_address"),
             }
 
-        # Passkey / Biometría activa (WebAuthn passkeys + credencial biométrica persistente)
         passkey_response = (
             supabase.table("passkeys")
             .select("id", count="exact")
@@ -699,13 +786,11 @@ async def get_security_stats(current_user: dict = Depends(get_current_user)):
 
         has_passkey = has_webauthn_passkey or has_biometric_credential
 
-        # 2FA status
         profile_response = supabase.table("profiles").select("two_factor_enabled").eq("id", user_id).execute()
         two_factor_enabled = False
         if profile_response.data:
             two_factor_enabled = bool(profile_response.data[0].get("two_factor_enabled", False))
 
-        # Security score
         security_score = 40
         if total_logins > 0:
             security_score += 10
@@ -721,7 +806,6 @@ async def get_security_stats(current_user: dict = Depends(get_current_user)):
             security_score += 20
         security_score = min(security_score, 100)
 
-        # Recomendaciones
         recommendations = []
         if not two_factor_enabled:
             recommendations.append("Activa la autenticación de dos factores (2FA) para mayor seguridad")
