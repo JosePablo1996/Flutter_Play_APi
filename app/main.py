@@ -2,7 +2,11 @@
 """
 Punto de entrada de la API.
 
-Versión: 3.6.6 (Revocación de sesión actual, cierre masivo con historial y purga de sesiones)
+Versión: 3.6.7 (Eliminación definitiva de cuenta y alineación de Zona de Peligro)
+
+Cambios v3.6.7:
+- ✅ Actualización de versión de la API a 3.6.7
+- ✅ Soporte para DELETE /api/v1/auth/account con revocación de sesiones, tokens y biometría
 
 Cambios v3.6.6:
 - ✅ Actualización de versión de la API a 3.6.6
@@ -98,7 +102,7 @@ logger.propagate = False
 # ============================================
 # CONFIGURACIÓN DE LA APLICACIÓN
 # ============================================
-API_VERSION = "3.6.6"
+API_VERSION = "3.6.7"
 
 
 @asynccontextmanager

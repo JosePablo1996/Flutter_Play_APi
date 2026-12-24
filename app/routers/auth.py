@@ -2,21 +2,11 @@
 """
 Router de autenticación.
 
+Cambios v3.6.7:
+- ✅ Agrega endpoint DELETE /api/v1/auth/account para eliminación definitiva de cuenta.
+
 Cambios v3.6.6:
 - ✅ Sincronización de versión con la API v3.6.6 y flujo de sesiones (revocación actual, cierre masivo y purga de historial).
-
-Cambios v3.6.5:
-- ✅ Alinea el reenvío de metadatos de dispositivo/web y Client Hints hacia login_alerts / session_manager.
-
-Cambios v3.6.4:
-- ✅ Soporte opcional de X-Login-Reason: biometric en /refresh (sin alertar en renovaciones silenciosas).
-- ✅ Conserva alerta biométrica explícita en /biometric/login (auth_method="biometric").
-- ✅ Reenvía metadatos de dispositivo (marca, modelo, SO, versión de app y ubicación) a login_alerts.
-
-Cambios v3.6.3:
-- ✅ Conserva exportaciones requeridas por otros routers (get_current_user, two_factor_tokens, otp_storage).
-- ✅ Normalización consistente de email y manejo seguro de errores en /login-otp-request y /login-with-otp.
-- ✅ Limpieza de cabecera Authorization y respuestas explícitas en /logout y /refresh.
 """
 
 from datetime import timedelta
@@ -131,6 +121,10 @@ def _get_supabase_anon() -> Client:
 
 class BiometricLoginRequest(BaseModel):
     biometric_token: str
+
+
+class DeleteAccountRequest(BaseModel):
+    password: Optional[str] = None
 
 
 def _hash_biometric_token(raw_token: str) -> str:
@@ -1522,4 +1516,105 @@ async def logout(request: Request, current_user: dict = Depends(get_current_user
     return {
         "message": "Sesión cerrada correctamente",
         "refresh_tokens_revoked": revoked,
+    }
+
+
+# ============================================
+# ELIMINAR CUENTA (/account)
+# ============================================
+
+@router.delete("/account")
+async def delete_account(
+    request: Request,
+    body: Optional[DeleteAccountRequest] = None,
+    current_user: dict = Depends(get_current_user),
+):
+    """Revoca sesiones, limpia datos vinculados y elimina la cuenta del usuario."""
+    user_id = current_user.get("sub")
+    email = (current_user.get("email") or "").strip().lower()
+    client_info = get_client_info(request)
+
+    if not user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token inválido",
+        )
+
+    supabase_admin = _get_supabase_admin()
+
+    # Si el usuario envió contraseña, validar contra Supabase Auth antes de borrar
+    provided_password = (body.password or "").strip() if body else ""
+    if provided_password and email:
+        try:
+            supabase_anon = _get_supabase_anon()
+            supabase_anon.auth.sign_in_with_password(
+                {"email": email, "password": provided_password}
+            )
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Contraseña actual incorrecta",
+            )
+
+    sessions_revoked = await revoke_all_user_sessions(
+        user_id,
+        except_token=None,
+        reason="account_deleted",
+    )
+    refresh_revoked = revoke_all_user_refresh_tokens(user_id)
+    biometric_revoked = _revoke_user_biometric_credentials(supabase_admin, user_id)
+
+    await log_security_change(
+        user_id=user_id,
+        change_type="account_deleted",
+        status="success",
+        ip_address=client_info["ip_address"],
+        user_agent=client_info["user_agent"],
+        details={
+            "sessions_revoked": sessions_revoked,
+            "refresh_revoked": refresh_revoked,
+            "biometric_revoked": biometric_revoked,
+        },
+    )
+    await log_activity(
+        user_id=user_id,
+        action="account_deleted",
+        details={"email": email},
+        ip_address=client_info["ip_address"],
+        user_agent=client_info["user_agent"],
+    )
+
+    # Limpieza defensiva de tablas de usuario (si no tienen ON DELETE CASCADE)
+    for table_name, column_name in (
+        ("user_sessions", "user_id"),
+        ("refresh_tokens", "user_id"),
+        ("biometric_credentials", "user_id"),
+        ("login_history", "user_id"),
+        ("security_changes", "user_id"),
+        ("activity_logs", "user_id"),
+        ("user_settings", "user_id"),
+        ("expenses", "user_id"),
+        ("categories", "user_id"),
+        ("budgets", "user_id"),
+        ("goals", "user_id"),
+        ("profiles", "id"),
+    ):
+        try:
+            supabase_admin.table(table_name).delete().eq(column_name, user_id).execute()
+        except Exception as e:
+            print(f"⚠️ [DELETE_ACCOUNT] Limpieza {table_name}: {e}")
+
+    try:
+        supabase_admin.auth.admin.delete_user(user_id)
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"No se pudo eliminar el usuario en Auth: {e}",
+        )
+
+    return {
+        "message": "Cuenta eliminada permanentemente",
+        "sessions_revoked": sessions_revoked,
+        "refresh_tokens_revoked": refresh_revoked,
+        "biometric_credentials_revoked": biometric_revoked,
     }
