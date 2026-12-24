@@ -2,11 +2,27 @@
 """
 Router de autenticación.
 
+Cambios v3.6.8:
+- ✅ En DELETE /account, la contraseña incorrecta devuelve 400 para no disparar cierre de sesión por token expirado.
+
 Cambios v3.6.7:
 - ✅ Agrega endpoint DELETE /api/v1/auth/account para eliminación definitiva de cuenta.
 
 Cambios v3.6.6:
 - ✅ Sincronización de versión con la API v3.6.6 y flujo de sesiones (revocación actual, cierre masivo y purga de historial).
+
+Cambios v3.6.5:
+- ✅ Alinea el reenvío de metadatos de dispositivo/web y Client Hints hacia login_alerts / session_manager.
+
+Cambios v3.6.4:
+- ✅ Soporte opcional de X-Login-Reason: biometric en /refresh (sin alertar en renovaciones silenciosas).
+- ✅ Conserva alerta biométrica explícita en /biometric/login (auth_method="biometric").
+- ✅ Reenvía metadatos de dispositivo (marca, modelo, SO, versión de app y ubicación) a login_alerts.
+
+Cambios v3.6.3:
+- ✅ Conserva exportaciones requeridas por otros routers (get_current_user, two_factor_tokens, otp_storage).
+- ✅ Normalización consistente de email y manejo seguro de errores en /login-otp-request y /login-with-otp.
+- ✅ Limpieza de cabecera Authorization y respuestas explícitas en /logout y /refresh.
 """
 
 from datetime import timedelta
@@ -1552,7 +1568,7 @@ async def delete_account(
             )
         except Exception:
             raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
+                status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Contraseña actual incorrecta",
             )
 
