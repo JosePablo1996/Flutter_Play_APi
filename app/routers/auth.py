@@ -3,6 +3,7 @@
 Router de autenticación.
 
 Cambios v3.6.8:
+- ✅ Biometría independiente por dispositivo (device_id / device_fingerprint) en /biometric/enable y /biometric/login.
 - ✅ Sincronización de versión con la API v3.6.8 (validación estricta de sesiones activas y política de sesión única).
 - ✅ get_current_user ahora valida vigencia de sesión en user_sessions vía dependencies.get_current_user.
 - ✅ Logs de diagnóstico en /biometric/login cuando falla la validación o rotación de la credencial biométrica.
@@ -140,8 +141,15 @@ def _get_supabase_anon() -> Client:
 # MODELOS Y HELPERS DE BIOMETRÍA / ALERTAS / HISTORIAL
 # ============================================
 
+class BiometricEnableRequest(BaseModel):
+    device_id: Optional[str] = None
+    device_fingerprint: Optional[str] = None
+
+
 class BiometricLoginRequest(BaseModel):
     biometric_token: str
+    device_id: Optional[str] = None
+    device_fingerprint: Optional[str] = None
 
 
 class DeleteAccountRequest(BaseModel):
@@ -150,6 +158,40 @@ class DeleteAccountRequest(BaseModel):
 
 def _hash_biometric_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def _resolve_device_id(
+    request: Request,
+    client_info: dict,
+    body_device_id: Optional[str] = None,
+) -> str:
+    raw = (
+        (body_device_id or "").strip()
+        or (request.headers.get("x-device-id") or "").strip()
+        or (request.headers.get("x-installation-id") or "").strip()
+    )
+    if raw:
+        return raw[:128]
+
+    fallback_source = "|".join(
+        [
+            str(client_info.get("device_name") or "unknown"),
+            str(client_info.get("os") or "unknown"),
+            str(client_info.get("device_type") or "unknown"),
+        ]
+    )
+    return "dev_" + hashlib.sha256(fallback_source.encode("utf-8")).hexdigest()[:24]
+
+
+def _resolve_device_fingerprint(
+    request: Request,
+    body_fingerprint: Optional[str] = None,
+) -> Optional[str]:
+    raw = (
+        (body_fingerprint or "").strip()
+        or (request.headers.get("x-device-fingerprint") or "").strip()
+    )
+    return raw[:256] if raw else None
 
 
 async def _safe_record_password_history(user_id: str, plain_password: str) -> None:
@@ -162,23 +204,43 @@ async def _safe_record_password_history(user_id: str, plain_password: str) -> No
         print(f"⚠️ [PASSWORD_HISTORY] No se pudo guardar hash para {user_id}: {e}")
 
 
-def _revoke_user_biometric_credentials(supabase_admin: Client, user_id: str) -> int:
+def _revoke_user_biometric_credentials(
+    supabase_admin: Client,
+    user_id: str,
+    *,
+    device_id: Optional[str] = None,
+    reason: str = "revoked",
+) -> int:
     now_iso = utcnow().isoformat()
-    existing = (
+    query = (
         supabase_admin.table("biometric_credentials")
         .select("id")
         .eq("user_id", user_id)
         .eq("is_active", True)
-        .execute()
+        .is_("revoked_at", "null")
     )
+    if device_id:
+        query = query.eq("device_id", device_id)
+
+    existing = query.execute()
     count = len(existing.data or [])
     if count > 0:
-        supabase_admin.table("biometric_credentials").update(
-            {
-                "is_active": False,
-                "revoked_at": now_iso,
-            }
-        ).eq("user_id", user_id).eq("is_active", True).execute()
+        update_query = (
+            supabase_admin.table("biometric_credentials")
+            .update(
+                {
+                    "is_active": False,
+                    "revoked_at": now_iso,
+                    "revoked_reason": reason,
+                }
+            )
+            .eq("user_id", user_id)
+            .eq("is_active", True)
+            .is_("revoked_at", "null")
+        )
+        if device_id:
+            update_query = update_query.eq("device_id", device_id)
+        update_query.execute()
     return count
 
 
@@ -758,16 +820,17 @@ async def login_with_otp(
 
 
 # ============================================
-# BIOMETRÍA PERMANENTE (enable / login / disable)
+# BIOMETRÍA POR DISPOSITIVO (enable / login / disable)
 # ============================================
 
 @router.post("/biometric/enable")
 @limiter.limit("10/minute")
 async def enable_biometric(
     request: Request,
+    body: Optional[BiometricEnableRequest] = None,
     current_user: dict = Depends(get_current_user),
 ):
-    """Registra una credencial biométrica persistente para el usuario actual."""
+    """Registra una credencial biométrica persistente para este dispositivo (sin borrar otros)."""
     user_id = current_user.get("sub")
     email = current_user.get("email")
     client_info = get_client_info(request)
@@ -778,19 +841,34 @@ async def enable_biometric(
             detail="Token inválido",
         )
 
+    device_id = _resolve_device_id(request, client_info, body.device_id if body else None)
+    device_fingerprint = _resolve_device_fingerprint(
+        request,
+        body.device_fingerprint if body else None,
+    )
+
     supabase_admin = _get_supabase_admin()
     raw_token = secrets.token_urlsafe(48)
     token_hash = _hash_biometric_token(raw_token)
     now_iso = utcnow().isoformat()
 
-    _revoke_user_biometric_credentials(supabase_admin, user_id)
+    _revoke_user_biometric_credentials(
+        supabase_admin,
+        user_id,
+        device_id=device_id,
+        reason="replaced_on_device",
+    )
 
     supabase_admin.table("biometric_credentials").insert(
         {
             "user_id": user_id,
+            "device_id": device_id,
+            "device_fingerprint": device_fingerprint,
             "token_hash": token_hash,
             "device_name": client_info["device_name"],
             "is_active": True,
+            "revoked_at": None,
+            "revoked_reason": None,
             "created_at": now_iso,
             "last_used_at": now_iso,
         }
@@ -802,19 +880,20 @@ async def enable_biometric(
         status="success",
         ip_address=client_info["ip_address"],
         user_agent=client_info["user_agent"],
-        details={"device": client_info["device_name"]},
+        details={"device": client_info["device_name"], "device_id": device_id},
     )
     await log_activity(
         user_id=user_id,
         action="biometric_enabled",
-        details={"device": client_info["device_name"]},
+        details={"device": client_info["device_name"], "device_id": device_id},
         ip_address=client_info["ip_address"],
         user_agent=client_info["user_agent"],
     )
 
-    print(f"🖐️ [BIOMETRIC] Habilitada para {email}")
+    print(f"🖐️ [BIOMETRIC] Habilitada para {email} (device_id={device_id})")
     return {
         "enabled": True,
+        "device_id": device_id,
         "biometric_token": raw_token,
     }
 
@@ -826,7 +905,7 @@ async def login_with_biometric(
     background_tasks: BackgroundTasks,
     body: BiometricLoginRequest,
 ):
-    """Inicia sesión usando una credencial biométrica persistente (sobrevive a logout)."""
+    """Inicia sesión usando una credencial biométrica persistente por dispositivo."""
     raw_token = (body.biometric_token or "").strip()
     if not raw_token:
         print("⚠️ [BIOMETRIC-LOGIN] Token biométrico vacío o faltante")
@@ -837,20 +916,33 @@ async def login_with_biometric(
 
     client_info = get_client_info(request)
     token_hash = _hash_biometric_token(raw_token)
+    requested_device_id = (
+        (body.device_id or "").strip()
+        or (request.headers.get("x-device-id") or "").strip()
+        or (request.headers.get("x-installation-id") or "").strip()
+        or None
+    )
+    device_fingerprint = _resolve_device_fingerprint(request, body.device_fingerprint)
+
     supabase_admin = _get_supabase_admin()
 
-    cred_res = (
+    cred_query = (
         supabase_admin.table("biometric_credentials")
-        .select("id, user_id, device_name")
+        .select("id, user_id, device_id, device_name")
         .eq("token_hash", token_hash)
         .eq("is_active", True)
-        .execute()
+        .is_("revoked_at", "null")
     )
+    if requested_device_id:
+        cred_query = cred_query.eq("device_id", requested_device_id)
+
+    cred_res = cred_query.execute()
 
     if not cred_res.data:
         print(
             f"⚠️ [BIOMETRIC-LOGIN] Hash no encontrado o inactivo "
-            f"(device={client_info['device_name']}, ip={client_info['ip_address']})"
+            f"(device={client_info['device_name']}, device_id={requested_device_id}, "
+            f"ip={client_info['ip_address']})"
         )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -860,6 +952,9 @@ async def login_with_biometric(
     cred = cred_res.data[0]
     cred_id = cred["id"]
     user_id = cred["user_id"]
+    resolved_device_id = cred.get("device_id") or _resolve_device_id(
+        request, client_info, requested_device_id
+    )
 
     profile_res = (
         supabase_admin.table("profiles")
@@ -884,21 +979,28 @@ async def login_with_biometric(
     next_hash = _hash_biometric_token(next_raw_token)
     now_iso = utcnow().isoformat()
 
+    update_payload = {
+        "token_hash": next_hash,
+        "device_id": resolved_device_id,
+        "device_name": client_info["device_name"],
+        "last_used_at": now_iso,
+    }
+    if device_fingerprint:
+        update_payload["device_fingerprint"] = device_fingerprint
+
     updated_cred = (
         supabase_admin.table("biometric_credentials")
-        .update(
-            {
-                "token_hash": next_hash,
-                "device_name": client_info["device_name"],
-                "last_used_at": now_iso,
-            }
-        )
+        .update(update_payload)
         .eq("id", cred_id)
         .eq("is_active", True)
+        .is_("revoked_at", "null")
         .execute()
     )
     if not updated_cred.data:
-        print(f"⚠️ [BIOMETRIC-LOGIN] Falló rotación de credencial id={cred_id} para {email}")
+        print(
+            f"⚠️ [BIOMETRIC-LOGIN] Falló rotación de credencial id={cred_id} "
+            f"(device_id={resolved_device_id}) para {email}"
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Credencial biométrica inválida o revocada. Actívala nuevamente en Configuración.",
@@ -941,7 +1043,11 @@ async def login_with_biometric(
     await log_activity(
         user_id=user_id,
         action="login",
-        details={"login_type": "biometric", "device": client_info["device_name"]},
+        details={
+            "login_type": "biometric",
+            "device": client_info["device_name"],
+            "device_id": resolved_device_id,
+        },
         ip_address=client_info["ip_address"],
         user_agent=client_info["user_agent"],
     )
@@ -967,6 +1073,7 @@ async def login_with_biometric(
         ),
     ).model_dump()
 
+    payload["device_id"] = resolved_device_id
     payload["biometric_token"] = next_raw_token
     return payload
 
@@ -975,9 +1082,10 @@ async def login_with_biometric(
 @limiter.limit("10/minute")
 async def disable_biometric(
     request: Request,
+    body: Optional[BiometricEnableRequest] = None,
     current_user: dict = Depends(get_current_user),
 ):
-    """Revoca las credenciales biométricas del usuario actual."""
+    """Revoca la credencial biométrica del dispositivo actual (o todas si no se indica)."""
     user_id = current_user.get("sub")
     client_info = get_client_info(request)
 
@@ -987,8 +1095,17 @@ async def disable_biometric(
             detail="Token inválido",
         )
 
+    device_id = (
+        (body.device_id or "").strip() if body and body.device_id else None
+    ) or (request.headers.get("x-device-id") or "").strip() or None
+
     supabase_admin = _get_supabase_admin()
-    revoked = _revoke_user_biometric_credentials(supabase_admin, user_id)
+    revoked = _revoke_user_biometric_credentials(
+        supabase_admin,
+        user_id,
+        device_id=device_id,
+        reason="disabled_by_user",
+    )
 
     await log_security_change(
         user_id=user_id,
@@ -996,17 +1113,17 @@ async def disable_biometric(
         status="success",
         ip_address=client_info["ip_address"],
         user_agent=client_info["user_agent"],
-        details={"revoked": revoked},
+        details={"revoked": revoked, "device_id": device_id or "all"},
     )
     await log_activity(
         user_id=user_id,
         action="biometric_disabled",
-        details={"revoked": revoked},
+        details={"revoked": revoked, "device_id": device_id or "all"},
         ip_address=client_info["ip_address"],
         user_agent=client_info["user_agent"],
     )
 
-    return {"enabled": False, "revoked": revoked}
+    return {"enabled": False, "revoked": revoked, "device_id": device_id}
 
 
 # ============================================
@@ -1329,7 +1446,11 @@ async def reset_password_with_otp(
         reason="password_reset",
     )
     refresh_revoked = revoke_all_user_refresh_tokens(user_id)
-    biometric_revoked = _revoke_user_biometric_credentials(supabase_admin, user_id)
+    biometric_revoked = _revoke_user_biometric_credentials(
+        supabase_admin,
+        user_id,
+        reason="password_reset",
+    )
 
     await log_security_change(
         user_id=user_id,
@@ -1458,7 +1579,11 @@ async def change_password(
         reason="password_change",
     )
     refresh_revoked = revoke_all_user_refresh_tokens(user_id)
-    biometric_revoked = _revoke_user_biometric_credentials(supabase_admin, user_id)
+    biometric_revoked = _revoke_user_biometric_credentials(
+        supabase_admin,
+        user_id,
+        reason="password_change",
+    )
 
     await log_security_change(
         user_id=user_id,
@@ -1597,7 +1722,11 @@ async def delete_account(
         reason="account_deleted",
     )
     refresh_revoked = revoke_all_user_refresh_tokens(user_id)
-    biometric_revoked = _revoke_user_biometric_credentials(supabase_admin, user_id)
+    biometric_revoked = _revoke_user_biometric_credentials(
+        supabase_admin,
+        user_id,
+        reason="account_deleted",
+    )
 
     await log_security_change(
         user_id=user_id,
