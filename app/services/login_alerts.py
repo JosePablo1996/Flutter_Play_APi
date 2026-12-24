@@ -108,6 +108,15 @@ def _clean_optional(value: str | None) -> str:
     return cleaned
 
 
+def _normalize_login_type(auth_method: str | None) -> str:
+    cleaned = (auth_method or "").strip().lower()
+    if not cleaned:
+        return "password"
+    if cleaned in ("2fa_backup_code", "two_factor", "two_factor_pending"):
+        return "2fa"
+    return cleaned
+
+
 def _is_android_signal(model: str | None, os_name: str | None, user_agent: str | None) -> bool:
     combined = f"{model or ''} {os_name or ''} {user_agent or ''}".lower()
     return "android" in combined
@@ -521,6 +530,8 @@ def record_login_and_maybe_alert_sync(
     app_version: str | None = None,
 ) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
+    normalized_auth_method = (auth_method or "password").strip() or "password"
+    normalized_login_type = _normalize_login_type(normalized_auth_method)
 
     try:
         supabase_admin = _get_supabase_admin()
@@ -612,12 +623,13 @@ def record_login_and_maybe_alert_sync(
                         {
                             "user_id": user_id,
                             "email": resolved_email,
-                            "auth_method": auth_method,
+                            "auth_method": normalized_auth_method,
+                            "login_type": normalized_login_type,
                             "device_label": resolved_device_label,
                             "device_hash": device_hash,
                             "ip_address": ip_address,
                             "user_agent": user_agent,
-                            "location_label": None,
+                            "location_label": location_label,
                             "is_new_device": is_new_device,
                             "alert_sent": False,
                             "created_at": now.isoformat(),
@@ -634,7 +646,7 @@ def record_login_and_maybe_alert_sync(
             email_sent = _send_alert_email_sendgrid_sync(
                 to_email=resolved_email,
                 user_name=resolved_name,
-                auth_method=auth_method,
+                auth_method=normalized_auth_method,
                 device_brand=normalized_brand,
                 device_model=normalized_model,
                 os_name=effective_os_name,
