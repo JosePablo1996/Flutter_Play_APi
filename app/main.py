@@ -2,7 +2,11 @@
 """
 Punto de entrada de la API.
 
-Versión: 3.6.5 (Normalización de alertas de login y soporte web/Client Hints)
+Versión: 3.6.6 (Revocación de sesión actual, cierre masivo con historial y purga de sesiones)
+
+Cambios v3.6.6:
+- ✅ Actualización de versión de la API a 3.6.6
+- ✅ Alineación con endpoints de sesiones: POST /revoke-current, revoke-all (include_current/clear_history) y DELETE /history
 
 Cambios v3.6.5:
 - ✅ Limpieza de plantillas de correo (sin fila "Dispositivo" ni imágenes rotas)
@@ -94,7 +98,7 @@ logger.propagate = False
 # ============================================
 # CONFIGURACIÓN DE LA APLICACIÓN
 # ============================================
-API_VERSION = "3.6.5"
+API_VERSION = "3.6.6"
 
 
 @asynccontextmanager

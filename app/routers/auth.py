@@ -2,6 +2,9 @@
 """
 Router de autenticación.
 
+Cambios v3.6.6:
+- ✅ Sincronización de versión con la API v3.6.6 y flujo de sesiones (revocación actual, cierre masivo y purga de historial).
+
 Cambios v3.6.5:
 - ✅ Alinea el reenvío de metadatos de dispositivo/web y Client Hints hacia login_alerts / session_manager.
 

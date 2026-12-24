@@ -494,8 +494,6 @@ async def purge_user_session_history(
 ) -> dict:
     """Elimina registros de sesiones previas y, si se solicita, el historial de logins."""
     supabase_admin = get_supabase_admin()
-    deleted_sessions = 0
-    deleted_logins = 0
 
     sessions_res = (
         supabase_admin.table("user_sessions")
@@ -505,6 +503,7 @@ async def purge_user_session_history(
     )
     deleted_sessions = len(sessions_res.data or [])
 
+    deleted_logins = 0
     if include_login_history:
         logins_res = (
             supabase_admin.table("login_history")
