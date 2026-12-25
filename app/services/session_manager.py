@@ -29,8 +29,10 @@ _INVALID_VALUES = {
     "null",
     "none",
     "other",
+    "n/a",
     "desconocido",
     "desconocida",
+    "dispositivo desconocido",
     "no especificada",
     "no especificado",
 }
@@ -59,6 +61,56 @@ def _clean_client_hint_platform(request: Request) -> Optional[str]:
     if "linux" in lower:
         return "Linux"
     return platform
+
+
+def _format_os_with_version(os_name: str, os_version: Optional[str]) -> str:
+    clean_os = (os_name or "").strip()
+    clean_ver = (os_version or "").strip()
+    if not clean_ver:
+        return clean_os or "Web"
+    if clean_os and clean_ver.lower().startswith(clean_os.lower()):
+        return clean_ver
+    return f"{clean_os} {clean_ver}".strip()
+
+
+def _lookup_device_fallback_by_id(device_id: Optional[str]) -> Optional[dict]:
+    """Busca marca/modelo/nombre previos por device_id si faltan en headers."""
+    clean_id = (device_id or "").strip()
+    if not clean_id:
+        return None
+
+    try:
+        supabase_admin = get_supabase_admin()
+
+        bio_res = (
+            supabase_admin.table("biometric_credentials")
+            .select("device_name")
+            .eq("device_id", clean_id)
+            .order("updated_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        bio_rows = bio_res.data or []
+        if bio_rows:
+            bio_name = (bio_rows[0].get("device_name") or "").strip()
+            if bio_name and bio_name.lower() not in _INVALID_VALUES:
+                return {"device_name": bio_name}
+
+        sess_res = (
+            supabase_admin.table("user_sessions")
+            .select("device_brand, device_model, device_name, device_type, browser, os")
+            .eq("device_fingerprint", clean_id)
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        sess_rows = sess_res.data or []
+        if sess_rows:
+            return sess_rows[0]
+    except Exception:
+        return None
+
+    return None
 
 
 def get_device_type(user_agent: str) -> str:
@@ -335,6 +387,7 @@ def get_client_info(request: Request) -> dict:
         if detected != "Navegador web":
             browser = detected
 
+    header_device_id = _clean_header(request, "x-device-id")
     header_brand = _clean_header(request, "x-device-brand")
     header_model = _clean_header(request, "x-device-model")
     header_os = _clean_header(request, "x-os-name")
@@ -344,12 +397,32 @@ def get_client_info(request: Request) -> dict:
     hint_platform = _clean_client_hint_platform(request)
     hint_model = _clean_header(request, "sec-ch-ua-model")
 
-    os_final = header_os or hint_platform or get_os(user_agent) or os_name
+    fallback_row = None
+    if (not header_brand or not header_model) and header_device_id:
+        fallback_row = _lookup_device_fallback_by_id(header_device_id)
+
+    os_final = (
+        header_os
+        or hint_platform
+        or (fallback_row.get("os") if fallback_row else None)
+        or get_os(user_agent)
+        or os_name
+    )
     if os_final.lower() == "linux" and "android" in (user_agent or "").lower():
         os_final = "Android"
 
-    device_brand = header_brand or hint_platform or get_device_brand(user_agent)
-    device_model = header_model or hint_model or get_device_model(user_agent)
+    device_brand = (
+        header_brand
+        or hint_platform
+        or (fallback_row.get("device_brand") if fallback_row else None)
+        or get_device_brand(user_agent)
+    )
+    device_model = (
+        header_model
+        or hint_model
+        or (fallback_row.get("device_model") if fallback_row else None)
+        or get_device_model(user_agent)
+    )
     if not header_model and not hint_model and "pc linux" in device_model.lower() and os_final == "Android":
         device_model = "Navegador Android"
 
@@ -361,11 +434,14 @@ def get_client_info(request: Request) -> dict:
     is_web = not bool(header_model)
     ip_address = get_client_ip(request)
 
+    fallback_name = (fallback_row.get("device_name") or "").strip() if fallback_row else ""
     if header_model:
         if header_brand and not header_model.lower().startswith(header_brand.lower()):
             device_name = f"{header_brand} {header_model} (Flutter App)"
         else:
             device_name = f"{header_model} (Flutter App)"
+    elif fallback_name and fallback_name.lower() not in _INVALID_VALUES:
+        device_name = fallback_name
     elif device_model not in ("Navegador web", "Navegador Android", "Navegador iOS"):
         if device_brand != "Web" and device_brand.lower() not in device_model.lower():
             device_name = f"{device_brand} {device_model} ({browser})"
@@ -374,6 +450,12 @@ def get_client_info(request: Request) -> dict:
     else:
         device_name = f"{os_final} ({browser})"
 
+    resolved_browser = (
+        "Flutter App"
+        if header_model
+        else ((fallback_row.get("browser") if fallback_row else None) or browser)
+    )
+
     device_fingerprint = (
         f"{device_brand}|{device_model}|{os_final}|{device_type}"
         if (header_brand or header_model or hint_platform or hint_model)
@@ -381,10 +463,11 @@ def get_client_info(request: Request) -> dict:
     )
 
     return {
+        "device_id": header_device_id,
         "device_type": device_type,
-        "browser": "Flutter App" if header_model else browser,
+        "browser": resolved_browser,
         "is_web": is_web,
-        "os": f"{os_final} {header_os_version}".strip() if header_os_version else os_final,
+        "os": _format_os_with_version(os_final, header_os_version),
         "device_brand": device_brand,
         "device_model": device_model,
         "device_name": device_name,
