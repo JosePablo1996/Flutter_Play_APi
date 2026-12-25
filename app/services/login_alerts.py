@@ -529,6 +529,10 @@ def record_login_and_maybe_alert_sync(
     is_web: bool | None = None,
     app_version: str | None = None,
 ) -> dict[str, Any]:
+    """
+    Envía alertas de inicio de sesión por correo sin insertar una fila duplicada
+    en `login_history` (el registro único lo realiza activity_logger.log_login_history).
+    """
     now = datetime.now(timezone.utc)
     normalized_auth_method = (auth_method or "password").strip() or "password"
     normalized_login_type = _normalize_login_type(normalized_auth_method)
@@ -554,10 +558,6 @@ def record_login_and_maybe_alert_sync(
             "Android"
             if bool(is_web) and _is_android_signal(normalized_model, os_name, user_agent)
             else os_name
-        )
-        resolved_device_label = _build_device_label(
-            device_brand=normalized_brand,
-            device_model=normalized_model,
         )
         device_hash, has_reliable_fingerprint = _build_device_hash(
             device_brand=normalized_brand,
@@ -610,37 +610,6 @@ def record_login_and_maybe_alert_sync(
             is_new_device or alert_on_every_login
         )
 
-        inserted_id = None
-        if not resolved_email:
-            print(
-                f"⚠️ [LOGIN_ALERTS] Sin email para user_id={user_id}; se omite insert en login_history"
-            )
-        else:
-            try:
-                insert_res = (
-                    supabase_admin.table("login_history")
-                    .insert(
-                        {
-                            "user_id": user_id,
-                            "email": resolved_email,
-                            "auth_method": normalized_auth_method,
-                            "login_type": normalized_login_type,
-                            "device_label": resolved_device_label,
-                            "device_hash": device_hash,
-                            "ip_address": ip_address,
-                            "user_agent": user_agent,
-                            "location_label": location_label,
-                            "is_new_device": is_new_device,
-                            "alert_sent": False,
-                            "created_at": now.isoformat(),
-                        }
-                    )
-                    .execute()
-                )
-                inserted_id = insert_res.data[0]["id"] if insert_res.data else None
-            except Exception as e:
-                print(f"⚠️ [LOGIN_ALERTS] Error insertando en login_history: {e}")
-
         email_sent = False
         if should_send_alert and resolved_email:
             email_sent = _send_alert_email_sendgrid_sync(
@@ -660,13 +629,29 @@ def record_login_and_maybe_alert_sync(
                 is_new_device=is_new_device,
             )
 
-            if inserted_id and email_sent:
+            if email_sent:
                 try:
-                    supabase_admin.table("login_history").update(
-                        {"alert_sent": True}
-                    ).eq("id", inserted_id).execute()
+                    latest_res = (
+                        supabase_admin.table("login_history")
+                        .select("id")
+                        .eq("user_id", user_id)
+                        .eq("login_type", normalized_login_type)
+                        .eq("ip_address", ip_address)
+                        .order("created_at", desc=True)
+                        .limit(1)
+                        .execute()
+                    )
+                    if latest_res.data:
+                        latest_id = latest_res.data[0]["id"]
+                        supabase_admin.table("login_history").update(
+                            {
+                                "alert_sent": True,
+                                "is_new_device": is_new_device,
+                                "device_hash": device_hash,
+                            }
+                        ).eq("id", latest_id).execute()
                 except Exception as e:
-                    print(f"⚠️ [LOGIN_ALERTS] Error actualizando alert_sent: {e}")
+                    print(f"⚠️ [LOGIN_ALERTS] Error actualizando alert_sent en login_history: {e}")
 
         return {
             "is_new_device": is_new_device,
