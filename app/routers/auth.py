@@ -10,6 +10,7 @@ Cambios v3.6.8:
 - ✅ Revocación de refresh_tokens previos al iniciar sesión en un nuevo dispositivo (session_manager.py).
 - ✅ Estandarización de motivos (revoked_all, concurrent_login, timeout, not_found) en sessions.py.
 - ✅ En DELETE /account, la contraseña incorrecta devuelve 400 para no disparar cierre de sesión por token expirado.
+- ✅ Evita duplicar login_history en 2fa_pending (se registra el acceso definitivo en 2FA).
 
 Cambios v3.6.7:
 - ✅ Agrega endpoint DELETE /api/v1/auth/account para eliminación definitiva de cuenta.
@@ -542,14 +543,13 @@ async def login(
                     "attempts": 0,
                 },
             )
-            await log_login_history(
+            # 2FA es un paso de verificación previo, no un inicio de sesión definitivo
+            await log_activity(
                 user_id=user_id,
-                email=email,
-                login_type="2fa_pending",
+                action="2fa_pending",
+                details={"login_type": "2fa", "device": client_info["device_name"]},
                 ip_address=client_info["ip_address"],
                 user_agent=client_info["user_agent"],
-                device_info=client_info,
-                status="pending",
             )
             return TokenResponse(
                 access_token=None,
