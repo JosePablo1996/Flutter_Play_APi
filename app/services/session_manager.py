@@ -587,17 +587,20 @@ async def revoke_all_sessions_for_user(
 async def purge_user_session_history(
     user_id: str,
     include_login_history: bool = True,
+    include_sessions: bool = False,
 ) -> dict:
-    """Elimina registros de sesiones previas y, si se solicita, el historial de logins."""
+    """Elimina el historial de logins y, solo si se solicita, las sesiones en user_sessions."""
     supabase_admin = get_supabase_admin()
 
-    sessions_res = (
-        supabase_admin.table("user_sessions")
-        .delete()
-        .eq("user_id", user_id)
-        .execute()
-    )
-    deleted_sessions = len(sessions_res.data or [])
+    deleted_sessions = 0
+    if include_sessions:
+        sessions_res = (
+            supabase_admin.table("user_sessions")
+            .delete()
+            .eq("user_id", user_id)
+            .execute()
+        )
+        deleted_sessions = len(sessions_res.data or [])
 
     deleted_logins = 0
     if include_login_history:

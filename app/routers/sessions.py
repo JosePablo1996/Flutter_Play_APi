@@ -2,6 +2,10 @@
 """
 Router de Sesiones.
 
+Cambios v3.2.8:
+- ✅ DELETE /sessions/history agrega include_sessions=False por defecto para no borrar la sesión activa.
+- ✅ POST /sessions/revoke-all solo purga user_sessions cuando include_current=True.
+
 Cambios v3.2.7:
 - ✅ Estandariza reason="revoked_all" cuando POST /sessions/revoke-all incluye la sesión actual.
 - ✅ Preserva y normaliza el motivo en GET /sessions/check-timeout (not_found, revoked_all, concurrent_login, timeout).
@@ -425,6 +429,7 @@ async def revoke_all_sessions(
         purged = await purge_user_session_history(
             user_id=user_id,
             include_login_history=True,
+            include_sessions=effective_include_current,
         )
 
     await log_activity(
@@ -458,21 +463,26 @@ async def revoke_all_sessions(
 @router.delete("/history")
 async def clear_session_history(
     include_login_history: bool = Query(default=True),
+    include_sessions: bool = Query(default=False),
     current_user: dict = Depends(get_current_user),
 ):
-    """Eliminar registros de sesiones previas y, opcionalmente, el historial de inicios de sesión."""
+    """Eliminar historial de inicios de sesión sin cerrar la sesión activa (salvo que include_sessions=True)."""
     user_id = current_user.get("sub") or current_user.get("id")
     email = current_user.get("email")
 
-    print(f"🗑️ [CLEAR_HISTORY] {email} (include_login_history={include_login_history})")
+    print(
+        f"🗑️ [CLEAR_HISTORY] {email} "
+        f"(include_login_history={include_login_history}, include_sessions={include_sessions})"
+    )
 
     purged = await purge_user_session_history(
         user_id=user_id,
         include_login_history=include_login_history,
+        include_sessions=include_sessions,
     )
 
     return {
-        "message": "Historial de sesiones eliminado correctamente",
+        "message": "Historial eliminado correctamente",
         "deleted": purged,
     }
 
